@@ -182,9 +182,14 @@ fn find_markdown_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
             }
         }
 
-        if path.is_dir() {
+        // Never follow symlinks (a cloned repo could link to any file).
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
             find_markdown_files(&path, files)?;
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             if let Some(ext) = path.extension() {
                 if ext == "md" {
                     files.push(path);
@@ -403,10 +408,20 @@ pub async fn slash_command_save(
     }
 
     // Create directories if needed
+    // RatKnight fork: refuse symlinked folders or files below the project /
+    // home folder (checked before creating anything), so the write can't
+    // land somewhere else.
+    let anchor = if scope == "project" {
+        base_dir.parent().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default()
+    } else {
+        crate::security::home_dir()?
+    };
+    crate::security::no_symlinks_below(&anchor, &file_path)?;
     fs::create_dir_all(&file_path).map_err(|e| format!("Failed to create directories: {}", e))?;
 
     // Add filename
     file_path = file_path.join(format!("{}.md", name));
+    crate::security::no_symlinks_below(&anchor, &file_path)?;
 
     // Build content with frontmatter
     let mut full_content = String::new();

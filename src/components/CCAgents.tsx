@@ -31,7 +31,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { api, type Agent, type AgentRunWithMetrics } from "@/lib/api";
-import { save, open } from "@tauri-apps/plugin-dialog";
+import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { cn } from "@/lib/utils";
 import { Toast, ToastContainer } from "@/components/ui/toast";
@@ -189,27 +189,14 @@ export const CCAgents: React.FC<CCAgentsProps> = ({ onBack, className }) => {
 
   const handleExportAgent = async (agent: Agent) => {
     try {
-      // Show native save dialog
-      const filePath = await save({
-        defaultPath: `${agent.name.toLowerCase().replace(/\s+/g, '-')}.opcode.json`,
-        filters: [{
-          name: 'opcode Agent',
-          extensions: ['opcode.json']
-        }]
-      });
-      
-      if (!filePath) {
-        // User cancelled the dialog
-        return;
-      }
-      
-      // Export the agent to the selected file
-      await invoke('export_agent_to_file', { 
+      // RatKnight fork: the backend shows the native save dialog itself.
+      const saved = await invoke<boolean>('export_agent_to_file', {
         id: agent.id!,
-        filePath 
+        filePath: `${agent.name.toLowerCase().replace(/\s+/g, '-')}.opcode.json`,
       });
-      
-      setToast({ message: `Agent "${agent.name}" exported successfully`, type: "success" });
+      if (saved) {
+        setToast({ message: `Agent "${agent.name}" exported successfully`, type: "success" });
+      }
     } catch (err) {
       console.error("Failed to export agent:", err);
       setToast({ message: "Failed to export agent", type: "error" });

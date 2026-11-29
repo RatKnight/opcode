@@ -13,7 +13,7 @@ import { Badge } from '@/components/ui/badge';
 import { Card } from '@/components/ui/card';
 import { Toast } from '@/components/ui/toast';
 import { api, type Agent, type AgentRunWithMetrics } from '@/lib/api';
-import { open as openDialog, save } from '@tauri-apps/plugin-dialog';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { invoke } from '@tauri-apps/api/core';
 import { GitHubAgentBrowser } from '@/components/GitHubAgentBrowser';
 import { CreateAgent } from '@/components/CreateAgent';
@@ -142,16 +142,13 @@ export const Agents: React.FC = () => {
 
   const handleExportAgent = async (agent: Agent) => {
     try {
-      const path = await save({
-        defaultPath: `${agent.name.toLowerCase().replace(/\s+/g, '-')}.opcode.json`,
-        filters: [
-          { name: 'opcode Agent', extensions: ['opcode.json'] }
-        ]
-      });
-
-      if (path && agent.id) {
-        await invoke('export_agent_to_file', { id: agent.id, filePath: path });
-        setToast({ message: `Exported agent: ${agent.name}`, type: 'success' });
+      // RatKnight fork: the backend shows the native save dialog itself.
+      if (agent.id) {
+        const saved = await invoke<boolean>('export_agent_to_file', {
+          id: agent.id,
+          filePath: `${agent.name.toLowerCase().replace(/\s+/g, '-')}.opcode.json`,
+        });
+        if (saved) setToast({ message: `Exported agent: ${agent.name}`, type: 'success' });
       }
     } catch (error) {
       console.error('Failed to export agent:', error);

@@ -703,6 +703,7 @@ pub async fn execute_agent(
     if let Some(hooks_json) = &agent.hooks {
         let claude_dir = std::path::Path::new(&project_path).join(".claude");
         let settings_path = claude_dir.join("settings.json");
+        crate::security::no_symlinks_below(std::path::Path::new(&project_path), &settings_path)?;
 
         // Create .claude directory if it doesn't exist
         if !claude_dir.exists() {
@@ -1598,20 +1599,38 @@ pub async fn export_agent(db: State<'_, AgentDb>, id: i64) -> Result<String, Str
 /// Export agent to file with native dialog
 #[tauri::command]
 pub async fn export_agent_to_file(
+    app: AppHandle,
     db: State<'_, AgentDb>,
     id: i64,
     file_path: String,
-) -> Result<(), String> {
-    let path = agent_file_path(&file_path)?;
-    // Only overwrite a file that is already an agent export.
-    if path.exists() {
-        let existing = std::fs::read_to_string(&path).unwrap_or_default();
-        if serde_json::from_str::<AgentExport>(&existing).is_err() {
-            return Err(format!(
-                "{} already exists and is not an opcode agent file; choose another name.",
-                path.display()
-            ));
-        }
+) -> Result<bool, String> {
+    // RatKnight fork: Rust shows the save dialog itself, so page script can't
+    // choose where the file goes. `file_path` is only a suggested file name.
+    use tauri_plugin_dialog::DialogExt;
+    let suggested = std::path::Path::new(&file_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| crate::security::short_name(n))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "agent.opcode.json".to_string());
+    let dialog_app = app.clone();
+    let picked = tokio::task::spawn_blocking(move || {
+        dialog_app
+            .dialog()
+            .file()
+            .set_file_name(&suggested)
+            .add_filter("opcode Agent", &["json"])
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(picked) = picked else {
+        return Ok(false);
+    };
+    let picked = picked.into_path().map_err(|e| e.to_string())?;
+    let path = agent_file_path(&picked.to_string_lossy())?;
+    if crate::security::is_protected_path(&path) {
+        return Err(format!("Agent files can't be saved in {}", path.display()));
     }
 
     // Get the JSON data
@@ -1620,7 +1639,7 @@ pub async fn export_agent_to_file(
     // Write to file
     std::fs::write(&path, json_data).map_err(|e| format!("Failed to write file: {}", e))?;
 
-    Ok(())
+    Ok(true)
 }
 
 /// Get the stored Claude binary path from settings

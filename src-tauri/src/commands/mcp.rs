@@ -156,17 +156,19 @@ pub async fn mcp_add(
         (None, Some(u)) => format!("URL: {}", u),
         _ => "(no command or URL)".to_string(),
     };
-    let env_keys: Vec<&String> = env.keys().collect();
+    // Show env values too: some (LD_PRELOAD, NODE_OPTIONS, PATH) run code.
+    let mut env_shown: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    env_shown.sort();
     crate::security::require_confirm(
         &app,
         "Add MCP server?",
         &format!(
-            "Add MCP server \"{}\" ({} transport, {} scope)?\n\n{}\nEnvironment variables: {}\n\nClaude will start this automatically in its sessions.",
+            "Add MCP server \"{}\" ({} transport, {} scope)?\n\n{}\nEnvironment variables:\n  {}\n\nClaude will start this automatically in its sessions.",
             name,
             transport,
             scope,
             what,
-            if env_keys.is_empty() { "none".to_string() } else { format!("{:?}", env_keys) }
+            if env_shown.is_empty() { "none".to_string() } else { env_shown.join("\n  ") }
         ),
         "Add server",
     )
@@ -785,6 +787,7 @@ pub async fn mcp_save_project_config(
 
     let project = crate::security::approved_project(&app, &project_path).await?;
     let mcp_json_path = project.join(".mcp.json");
+    crate::security::no_symlinks_below(&project, &mcp_json_path)?;
 
     let json_content = serde_json::to_string_pretty(&config)
         .map_err(|e| format!("Failed to serialize config: {}", e))?;

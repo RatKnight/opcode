@@ -22,7 +22,7 @@ import { Toast } from '@/components/ui/toast';
 import { api, type Agent, type AgentRunWithMetrics } from '@/lib/api';
 import { useTabState } from '@/hooks/useTabState';
 import { formatISOTimestamp } from '@/lib/date-utils';
-import { open as openDialog, save } from '@tauri-apps/plugin-dialog';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { invoke } from '@tauri-apps/api/core';
 import { GitHubAgentBrowser } from '@/components/GitHubAgentBrowser';
 
@@ -181,19 +181,13 @@ export const AgentsModal: React.FC<AgentsModalProps> = ({ open, onOpenChange }) 
 
   const handleExportAgent = async (agent: Agent) => {
     try {
-      const exportData = await api.exportAgent(agent.id!);
-      const filePath = await save({
-        defaultPath: `${agent.name.toLowerCase().replace(/\s+/g, '-')}.json`,
-        filters: [{
-          name: 'JSON',
-          extensions: ['json']
-        }]
+      // RatKnight fork: upstream called a non-existent write_file command;
+      // the backend now shows the native save dialog and writes the file.
+      const saved = await invoke<boolean>('export_agent_to_file', {
+        id: agent.id!,
+        filePath: `${agent.name.toLowerCase().replace(/\s+/g, '-')}.opcode.json`,
       });
-      
-      if (filePath) {
-        await invoke('write_file', { path: filePath, content: JSON.stringify(exportData, null, 2) });
-        setToast({ message: "Agent exported successfully", type: "success" });
-      }
+      if (saved) setToast({ message: "Agent exported successfully", type: "success" });
     } catch (error) {
       console.error('Failed to export agent:', error);
       setToast({ message: "Failed to export agent", type: "error" });

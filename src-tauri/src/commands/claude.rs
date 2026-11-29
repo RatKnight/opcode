@@ -1078,6 +1078,16 @@ pub async fn save_system_prompt(content: String) -> Result<String, String> {
     Ok("System prompt saved successfully".to_string())
 }
 
+/// Null, [], {} or an object of only such values.
+fn json_emptyish(v: Option<&serde_json::Value>) -> bool {
+    match v {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Array(a)) => a.is_empty(),
+        Some(serde_json::Value::Object(o)) => o.values().all(|x| json_emptyish(Some(x))),
+        _ => false,
+    }
+}
+
 /// Saves the Claude settings file
 #[tauri::command]
 pub async fn save_claude_settings(
@@ -1104,11 +1114,16 @@ pub async fn save_claude_settings(
         "outputStyle", "spinnerTipsEnabled", "preferredNotifChannel",
     ];
     let mut changed: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let empty = serde_json::Map::new();
     let old_map = old.as_object().unwrap_or(&empty);
     let new_map = settings.as_object().unwrap_or(&empty);
     for key in old_map.keys().chain(new_map.keys()) {
-        if COSMETIC.contains(&key.as_str()) || changed.iter().any(|k| k.starts_with(&format!("{key}:"))) {
+        if COSMETIC.contains(&key.as_str()) || !seen.insert(key.as_str()) {
+            continue;
+        }
+        // Treat a missing key and an empty value ({}, [], {"allow": []}) as the same.
+        if json_emptyish(old_map.get(key)) && json_emptyish(new_map.get(key)) {
             continue;
         }
         if old_map.get(key) != new_map.get(key) {
@@ -1130,6 +1145,23 @@ pub async fn save_claude_settings(
             "Save settings",
         )
         .await?;
+    }
+
+    // The Settings page only sends permissions.allow/deny; keep the other
+    // permissions keys (ask, defaultMode, additionalDirectories) instead of
+    // silently dropping them.
+    let mut settings = settings;
+    if let (Some(old_perm), Some(new_perm)) = (
+        old.get("permissions").and_then(|v| v.as_object()).cloned(),
+        settings.get_mut("permissions").and_then(|v| v.as_object_mut()),
+    ) {
+        for (k, v) in old_perm {
+            new_perm.entry(k).or_insert(v);
+        }
+    }
+    // Don't create empty keys the file didn't have.
+    if let Some(map) = settings.as_object_mut() {
+        map.retain(|k, v| old.get(k).is_some() || !json_emptyish(Some(v)));
     }
 
     // Pretty print the JSON with 2-space indentation
@@ -1348,7 +1380,7 @@ pub async fn execute_claude_code(
         "stream-json".to_string(),
         "--verbose".to_string(),
     ];
-    let run = super::permissions::for_run(None, &project_path);
+    let run = super::permissions::for_run(None, &project_path, true);
     let args = super::permissions::apply_args(args, &run);
 
     let cmd = create_system_command(&claude_path, args, &project_path);
@@ -1381,7 +1413,7 @@ pub async fn continue_claude_code(
         "stream-json".to_string(),
         "--verbose".to_string(),
     ];
-    let run = super::permissions::for_run(None, &project_path);
+    let run = super::permissions::for_run(None, &project_path, false);
     let args = super::permissions::apply_args(args, &run);
 
     let cmd = create_system_command(&claude_path, args, &project_path);
@@ -1418,7 +1450,7 @@ pub async fn resume_claude_code(
         "--verbose".to_string(),
     ];
     crate::security::validate_id("session id", &session_id)?;
-    let run = super::permissions::for_run(Some(&session_id), &project_path);
+    let run = super::permissions::for_run(Some(&session_id), &project_path, false);
     let args = super::permissions::apply_args(args, &run);
 
     let cmd = create_system_command(&claude_path, args, &project_path);
@@ -2089,8 +2121,26 @@ pub async fn restore_checkpoint(
         .load_checkpoint(&result.checkpoint.project_id, &session_id, &checkpoint_id)
         .map_err(|e| format!("Failed to load checkpoint data: {}", e))?;
 
-    fs::write(&session_path, messages)
-        .map_err(|e| format!("Failed to update session file: {}", e))?;
+    // RatKnight fork: checkpoint messages can come from the webview
+    // (track_checkpoint_message), so only *rewind* the real session file:
+    // write them back only if they are an earlier prefix of what is on disk.
+    let current = fs::read_to_string(&session_path).unwrap_or_default();
+    let cur_lines: Vec<&str> = current.lines().filter(|l| !l.trim().is_empty()).collect();
+    let cp_lines: Vec<&str> = messages.lines().filter(|l| !l.trim().is_empty()).collect();
+    let is_prefix = cp_lines.len() <= cur_lines.len() && cur_lines[..cp_lines.len()] == cp_lines[..];
+    let mut result = result;
+    if is_prefix {
+        let mut text = cp_lines.join("\n");
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        fs::write(&session_path, text)
+            .map_err(|e| format!("Failed to update session file: {}", e))?;
+    } else {
+        result.warnings.push(
+            "The conversation was not rewound: the checkpoint's messages don't match this session's history.".to_string(),
+        );
+    }
 
     Ok(result)
 }
@@ -2643,14 +2693,16 @@ pub async fn update_hooks_config(
             .join("settings.json"),
         "project" => {
             let path = project_path.ok_or("Project path required for project scope")?;
-            let claude_dir = PathBuf::from(path).join(".claude");
+            let claude_dir = PathBuf::from(&path).join(".claude");
+            crate::security::no_symlinks_below(std::path::Path::new(&path), &claude_dir.join("settings.json"))?;
             fs::create_dir_all(&claude_dir)
                 .map_err(|e| format!("Failed to create .claude directory: {}", e))?;
             claude_dir.join("settings.json")
         }
         "local" => {
             let path = project_path.ok_or("Project path required for local scope")?;
-            let claude_dir = PathBuf::from(path).join(".claude");
+            let claude_dir = PathBuf::from(&path).join(".claude");
+            crate::security::no_symlinks_below(std::path::Path::new(&path), &claude_dir.join("settings.local.json"))?;
             fs::create_dir_all(&claude_dir)
                 .map_err(|e| format!("Failed to create .claude directory: {}", e))?;
             claude_dir.join("settings.local.json")

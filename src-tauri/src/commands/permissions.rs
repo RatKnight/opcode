@@ -78,8 +78,15 @@ fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
         state.loaded = true;
         if let Some(file) = FILE.get() {
             if let Ok(text) = fs::read_to_string(file) {
-                if let Ok(chats) = serde_json::from_str(&text) {
+                if let Ok(chats) = serde_json::from_str::<HashMap<String, ChatPermissions>>(&text) {
                     state.chats = chats;
+                }
+            }
+            // Full access lasts for one app run only; every chat starts the
+            // next run in standard mode (approved rules are kept).
+            for chat in state.chats.values_mut() {
+                if chat.mode == "full" {
+                    chat.mode = "standard".to_string();
                 }
             }
         }
@@ -110,17 +117,20 @@ pub struct RunPermissions {
     pub allowed: Vec<String>,
 }
 
-pub fn for_run(session_key: Option<&str>, project_path: &str) -> RunPermissions {
+/// `new_chat` is false for `--continue`, which resumes an existing chat and
+/// must not pick up a pending "full access for the next new chat".
+pub fn for_run(session_key: Option<&str>, project_path: &str, new_chat: bool) -> RunPermissions {
     with_state(|s| {
         let (full, mut allowed) = match session_key {
             Some(k) => {
                 let chat = s.chats.get(k).cloned().unwrap_or_default();
                 (chat.mode == "full", chat.allowed)
             }
-            None => (
+            None if new_chat => (
                 s.pending_new_full.remove(project_path).unwrap_or(false),
                 Vec::new(),
             ),
+            None => (false, Vec::new()),
         };
         if let Some(k) = session_key {
             if let Some(once) = s.once.remove(k) {
@@ -168,6 +178,16 @@ pub fn prompt_last(mut args: Vec<String>) -> Vec<String> {
         }
     }
     args
+}
+
+/// An absolute, rule-safe path that is not in a protected folder.
+fn abs_rule_path(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    let ok = p.is_absolute()
+        && rule_safe(path)
+        && !path.contains(['[', ']', '{', '}', '?'])
+        && !crate::security::is_protected_path(p);
+    ok.then(|| path.to_string())
 }
 
 /// Characters that carry meaning in permission rules (wildcards, rule
@@ -223,6 +243,22 @@ fn rule_for(tool_name: &str, input: &serde_json::Value) -> (Option<String>, Stri
                 (Some(format!("Edit(/{path})")), shown)
             } else {
                 (None, shown)
+            }
+        }
+        "Read" => {
+            let path = s("file_path");
+            let shown = format!("Read: {path}");
+            match abs_rule_path(&path) {
+                Some(p) => (Some(format!("Read(/{p})")), shown),
+                None => (None, shown),
+            }
+        }
+        "Glob" | "Grep" => {
+            let path = s("path");
+            let shown = format!("{tool_name} in {path} (read anything under that folder)");
+            match abs_rule_path(&path) {
+                Some(p) => (Some(format!("Read(/{}/**)", p.trim_end_matches('/'))), shown),
+                None => (None, format!("{tool_name}: {}", if path.is_empty() { "(no folder given)" } else { &path })),
             }
         }
         // Other tools have no narrower rule form; approve the tool by name.

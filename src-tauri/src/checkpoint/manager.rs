@@ -38,7 +38,10 @@ impl RestorePlan {
             }
             out
         };
-        let mut t = format!("Project: {}\n\n", self.project_root.display());
+        let mut t = format!(
+            "Project: {}\nThe conversation is also rewound to this checkpoint.\n\n",
+            self.project_root.display()
+        );
         if self.deletes.is_empty() && self.writes.is_empty() {
             t.push_str("No files need to change.\n");
         }

