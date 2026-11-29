@@ -491,7 +491,7 @@ async fn execute_claude_command(
         "--output-format",
         "stream-json",
         "--verbose",
-        "--dangerously-skip-permissions",
+        // RatKnight fork: no --dangerously-skip-permissions over the network server.
     ];
     cmd.args(args);
     cmd.current_dir(&project_path);
@@ -604,7 +604,7 @@ async fn continue_claude_command(
         "--output-format",
         "stream-json",
         "--verbose",
-        "--dangerously-skip-permissions",
+        // RatKnight fork: no --dangerously-skip-permissions over the network server.
     ]);
     cmd.current_dir(&project_path);
     cmd.stdout(std::process::Stdio::piped());
@@ -692,7 +692,7 @@ async fn resume_claude_command(
         "--output-format",
         "stream-json",
         "--verbose",
-        "--dangerously-skip-permissions",
+        // RatKnight fork: no --dangerously-skip-permissions over the network server.
     ];
     cmd.args(args);
     cmd.current_dir(&project_path);

@@ -16,6 +16,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { Popover } from "@/components/ui/popover";
 import {
   Dialog,
@@ -91,6 +92,8 @@ export const AgentExecution: React.FC<AgentExecutionProps> = ({
   const [projectPath] = useState(initialProjectPath || "");
   const [task, setTask] = useState(agent.default_task || "");
   const [model, setModel] = useState(agent.model || "sonnet");
+  // RatKnight fork: agents run unattended, so full permissions is opt-in per run.
+  const [fullPermissions, setFullPermissions] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   
   // Get tab state functions
@@ -304,7 +307,7 @@ export const AgentExecution: React.FC<AgentExecutionProps> = ({
       unlistenRefs.current = [];
       
       // Execute the agent and get the run ID
-      const executionRunId = await api.executeAgent(agent.id!, projectPath, task, model);
+      const executionRunId = await api.executeAgent(agent.id!, projectPath, task, model, fullPermissions);
       console.log("Agent execution started with run ID:", executionRunId);
       setRunId(executionRunId);
       
@@ -713,6 +716,19 @@ export const AgentExecution: React.FC<AgentExecutionProps> = ({
                     )}
                   </Button>
                 </motion.div>
+              </div>
+              <div className="flex items-center gap-2">
+                <Switch
+                  id="agent-full-permissions"
+                  checked={fullPermissions}
+                  onCheckedChange={setFullPermissions}
+                  disabled={isRunning}
+                />
+                <Label htmlFor="agent-full-permissions" className="text-caption text-muted-foreground">
+                  {fullPermissions
+                    ? "Full permissions: this run can use any tool without asking"
+                    : "Only tools allowed in your Claude settings can run"}
+                </Label>
               </div>
               {projectPath && (
                 <p className="text-caption text-muted-foreground">

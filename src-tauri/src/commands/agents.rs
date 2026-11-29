@@ -683,6 +683,7 @@ pub async fn execute_agent(
     project_path: String,
     task: String,
     model: Option<String>,
+    full_permissions: Option<bool>,
     db: State<'_, AgentDb>,
     registry: State<'_, crate::process::ProcessRegistryState>,
 ) -> Result<i64, String> {
@@ -763,8 +764,8 @@ pub async fn execute_agent(
         "--output-format".to_string(),
         "stream-json".to_string(),
         "--verbose".to_string(),
-        "--dangerously-skip-permissions".to_string(),
     ];
+    let args = crate::commands::claude::with_permission_mode(args, full_permissions.unwrap_or(false));
 
     // Always use system binary execution (sidecar removed)
     spawn_agent_system(

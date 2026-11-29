@@ -1220,6 +1220,41 @@ pub async fn load_session_history(
     Ok(messages)
 }
 
+/// Standing instruction for chat sessions (RatKnight fork): ask in the chat
+/// before changing anything, unless the user already said yes in this chat.
+/// This is guidance to the model, not an enforced block.
+pub(crate) const ASK_BEFORE_CHANGES_PROMPT: &str = "\
+You are running inside the opcode desktop app, where tool calls are not shown to the user \
+for approval. Before taking any action that changes anything (editing, creating, moving or \
+deleting files; running commands that install, modify, commit, push, deploy, send or delete; \
+changing settings or services), stop and ask the user in the chat, describing exactly what \
+you intend to do, and wait for their reply. Reading files, searching, and running read-only \
+commands do not need permission. If the user has already given permission earlier in this \
+conversation for that action or that kind of action, go ahead without asking again. If you \
+are unsure whether something counts as a change, ask.";
+
+/// Add Claude's permission flag for a run (RatKnight fork).
+///
+/// Upstream always passed `--dangerously-skip-permissions` with no way to turn it
+/// off. Here it is added only when `full_permissions` is true; otherwise Claude
+/// follows the user's permission rules in ~/.claude/settings.json, and anything
+/// those don't allow is denied (there is no approval prompt in -p mode).
+pub(crate) fn with_permission_mode(mut args: Vec<String>, full_permissions: bool) -> Vec<String> {
+    if full_permissions {
+        log::info!("Full permissions for this run: --dangerously-skip-permissions");
+        args.push("--dangerously-skip-permissions".to_string());
+    }
+    args
+}
+
+/// Chat sessions: permission mode plus the ask-before-changes instruction.
+fn chat_args(mut args: Vec<String>, full_permissions: Option<bool>) -> Vec<String> {
+    args.push("--append-system-prompt".to_string());
+    args.push(ASK_BEFORE_CHANGES_PROMPT.to_string());
+    // Default ON for chats, relying on the ask-first instruction above.
+    with_permission_mode(args, full_permissions.unwrap_or(true))
+}
+
 /// Execute a new interactive Claude Code session with streaming output
 #[tauri::command]
 pub async fn execute_claude_code(
@@ -1227,6 +1262,7 @@ pub async fn execute_claude_code(
     project_path: String,
     prompt: String,
     model: String,
+    full_permissions: Option<bool>,
 ) -> Result<(), String> {
     log::info!(
         "Starting new Claude Code session in: {} with model: {}",
@@ -1244,8 +1280,8 @@ pub async fn execute_claude_code(
         "--output-format".to_string(),
         "stream-json".to_string(),
         "--verbose".to_string(),
-        "--dangerously-skip-permissions".to_string(),
     ];
+    let args = chat_args(args, full_permissions);
 
     let cmd = create_system_command(&claude_path, args, &project_path);
     spawn_claude_process(app, cmd, prompt, model, project_path).await
@@ -1258,6 +1294,7 @@ pub async fn continue_claude_code(
     project_path: String,
     prompt: String,
     model: String,
+    full_permissions: Option<bool>,
 ) -> Result<(), String> {
     log::info!(
         "Continuing Claude Code conversation in: {} with model: {}",
@@ -1276,8 +1313,8 @@ pub async fn continue_claude_code(
         "--output-format".to_string(),
         "stream-json".to_string(),
         "--verbose".to_string(),
-        "--dangerously-skip-permissions".to_string(),
     ];
+    let args = chat_args(args, full_permissions);
 
     let cmd = create_system_command(&claude_path, args, &project_path);
     spawn_claude_process(app, cmd, prompt, model, project_path).await
@@ -1291,6 +1328,7 @@ pub async fn resume_claude_code(
     session_id: String,
     prompt: String,
     model: String,
+    full_permissions: Option<bool>,
 ) -> Result<(), String> {
     log::info!(
         "Resuming Claude Code session: {} in: {} with model: {}",
@@ -1311,8 +1349,8 @@ pub async fn resume_claude_code(
         "--output-format".to_string(),
         "stream-json".to_string(),
         "--verbose".to_string(),
-        "--dangerously-skip-permissions".to_string(),
     ];
+    let args = chat_args(args, full_permissions);
 
     let cmd = create_system_command(&claude_path, args, &project_path);
     spawn_claude_process(app, cmd, prompt, model, project_path).await

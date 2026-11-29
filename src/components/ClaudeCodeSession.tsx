@@ -7,7 +7,9 @@ import {
   ChevronUp,
   X,
   Hash,
-  Wrench
+  Wrench,
+  Shield,
+  ShieldAlert
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -88,6 +90,15 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
   const [showTimeline, setShowTimeline] = useState(false);
   const [timelineVersion, setTimelineVersion] = useState(0);
   const [showSettings, setShowSettings] = useState(false);
+  // RatKnight fork: per-session permission mode.
+  // ON (default): --dangerously-skip-permissions, and the backend tells Claude to
+  //   ask in the chat before changing anything unless already allowed in this chat.
+  // OFF (strict): only the rules in ~/.claude/settings.json apply; others are denied.
+  // Not remembered between sessions; turning it back on asks for confirmation.
+  const [fullPermissions, setFullPermissions] = useState(true);
+  const fullPermissionsRef = useRef(true);
+  const [showFullPermissionsConfirm, setShowFullPermissionsConfirm] = useState(false);
+  const [permissionDenials, setPermissionDenials] = useState<string[]>([]);
   const [showForkDialog, setShowForkDialog] = useState(false);
   const [showSlashCommandsSettings, setShowSlashCommandsSettings] = useState(false);
   const [forkCheckpointId, setForkCheckpointId] = useState<string | null>(null);
@@ -151,6 +162,10 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
   useEffect(() => {
     queuedPromptsRef.current = queuedPrompts;
   }, [queuedPrompts]);
+
+  useEffect(() => {
+    fullPermissionsRef.current = fullPermissions;
+  }, [fullPermissions]);
 
   // Get effective session info (from prop or extracted) - use useMemo to ensure it updates
   const effectiveSession = useMemo(() => {
@@ -606,6 +621,16 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
             // Store raw JSONL
             setRawJsonlOutput((prev) => [...prev, rawPayload]);
 
+            // Tell the user when Claude was blocked by permission rules
+            if (message.type === 'result' && Array.isArray((message as any).permission_denials)) {
+              const denied = Array.from(new Set<string>(
+                (message as any).permission_denials
+                  .map((d: any) => d?.tool_name)
+                  .filter((n: unknown): n is string => typeof n === 'string')
+              ));
+              setPermissionDenials(denied);
+            }
+
             // Track enhanced tool execution
             if (message.type === 'assistant' && message.message?.content) {
               const toolUses = message.message.content.filter((c: any) => c.type === 'tool_use');
@@ -856,13 +881,15 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
           console.log('[ClaudeCodeSession] Resuming session:', effectiveSession.id);
           trackEvent.sessionResumed(effectiveSession.id);
           trackEvent.modelSelected(model);
-          await api.resumeClaudeCode(projectPath, effectiveSession.id, prompt, model);
+          setPermissionDenials([]);
+          await api.resumeClaudeCode(projectPath, effectiveSession.id, prompt, model, fullPermissionsRef.current);
         } else {
           console.log('[ClaudeCodeSession] Starting new session');
           setIsFirstPrompt(false);
           trackEvent.sessionCreated(model, 'prompt_input');
           trackEvent.modelSelected(model);
-          await api.executeClaudeCode(projectPath, prompt, model);
+          setPermissionDenials([]);
+          await api.executeClaudeCode(projectPath, prompt, model, fullPermissionsRef.current);
         }
       }
     } catch (err) {
@@ -1260,6 +1287,42 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
       )}
 
       {/* Error indicator */}
+      <Dialog open={showFullPermissionsConfirm} onOpenChange={setShowFullPermissionsConfirm}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Switch back to ask-in-chat mode?</DialogTitle>
+            <DialogDescription>
+              Claude will be able to run any command and edit or delete any file. It is instructed
+              to ask you in this chat before changing anything you haven't already approved, but
+              that is an instruction, not a hard block. Your permission rules in
+              ~/.claude/settings.json are skipped while this mode is on.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setShowFullPermissionsConfirm(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={() => {
+                setFullPermissions(true);
+                setShowFullPermissionsConfirm(false);
+              }}
+            >
+              Use ask-in-chat mode
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {permissionDenials.length > 0 && !fullPermissions && (
+        <div className="rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 text-sm text-amber-700 dark:text-amber-300 mb-4 w-full max-w-6xl mx-auto">
+          Claude was blocked from using: {permissionDenials.join(", ")}. To allow it, add those tools
+          to <code>permissions.allow</code> in ~/.claude/settings.json, or switch this session to
+          ask-in-chat mode (shield button) and send the request again.
+        </div>
+      )}
+
       {error && (
         <motion.div
           initial={{ opacity: 0, y: 8 }}
@@ -1576,6 +1639,39 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
                       align="end"
                     />
                   )}
+                  <TooltipSimple
+                    content={fullPermissions
+                      ? "Ask-in-chat mode: Claude can use any tool but is told to ask you here before changing anything. Click for strict mode."
+                      : "Strict mode: only tools allowed in your Claude settings can run. Click to return to ask-in-chat mode."}
+                    side="top"
+                  >
+                    <motion.div
+                      whileTap={{ scale: 0.97 }}
+                      transition={{ duration: 0.15 }}
+                    >
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        aria-pressed={fullPermissions}
+                        onClick={() => {
+                          if (fullPermissions) {
+                            setFullPermissions(false);
+                          } else {
+                            setShowFullPermissionsConfirm(true);
+                          }
+                        }}
+                        className={cn(
+                          "h-8 gap-1 px-2 text-xs",
+                          fullPermissions
+                            ? "text-amber-600 dark:text-amber-400 hover:text-amber-600"
+                            : "text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        {fullPermissions ? <ShieldAlert className="h-3.5 w-3.5" /> : <Shield className="h-3.5 w-3.5" />}
+                        <span>{fullPermissions ? "Ask in chat" : "Strict"}</span>
+                      </Button>
+                    </motion.div>
+                  </TooltipSimple>
                   <TooltipSimple content="Checkpoint Settings" side="top">
                     <motion.div
                       whileTap={{ scale: 0.97 }}
