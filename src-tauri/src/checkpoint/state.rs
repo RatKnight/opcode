@@ -58,7 +58,7 @@ impl CheckpointState {
         // RatKnight fork: ids become path components and the project path is
         // where restores write, so validate both before touching anything.
         crate::security::validate_id("session id", &session_id).map_err(anyhow::Error::msg)?;
-        crate::security::validate_id("project id", &project_id).map_err(anyhow::Error::msg)?;
+        crate::security::validate_project_id(&project_id).map_err(anyhow::Error::msg)?;
         let project_path =
             crate::security::require_already_approved(&project_path).await.map_err(anyhow::Error::msg)?;
 

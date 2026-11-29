@@ -139,6 +139,25 @@ pub fn validate_id(kind: &str, value: &str) -> Result<(), String> {
     }
 }
 
+/// Claude Code project ids are folder names under `~/.claude/projects`, made
+/// from the project path with separators turned into `-`, so Linux ones start
+/// with `-` (e.g. `-var-home-andy`). They are only ever used as a path
+/// component, never as a CLI argument, so a leading `-` is fine here; a
+/// leading `.` (`.`, `..`, hidden names) is not.
+pub fn validate_project_id(value: &str) -> Result<(), String> {
+    let ok = !value.is_empty()
+        && value.len() <= 255
+        && !value.starts_with('.')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("Invalid project id: {value:?}"))
+    }
+}
+
 pub fn home_dir() -> Result<PathBuf, String> {
     dirs::home_dir().ok_or_else(|| "Could not find the home directory".to_string())
 }
@@ -634,5 +653,15 @@ mod tests {
         assert!(!r.contains("sk-ant-api03"), "{r}");
         assert!(!r.contains("pw@"), "{r}");
         assert!(!r.contains("xyz"), "{r}");
+    }
+
+    #[test]
+    fn project_ids_allow_leading_dash() {
+        assert!(validate_project_id("-var-home-andy").is_ok());
+        assert!(validate_project_id("C--Users-mbung-Claude").is_ok());
+        assert!(validate_project_id("..").is_err());
+        assert!(validate_project_id(".").is_err());
+        assert!(validate_project_id("-a/../b").is_err());
+        assert!(validate_project_id("").is_err());
     }
 }

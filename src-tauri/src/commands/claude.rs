@@ -808,7 +808,7 @@ pub async fn create_project(app: AppHandle, path: String) -> Result<Project, Str
 /// Gets sessions for a specific project
 #[tauri::command]
 pub async fn get_project_sessions(project_id: String) -> Result<Vec<Session>, String> {
-    crate::security::validate_id("project id", &project_id)?;
+    crate::security::validate_project_id(&project_id)?;
     // Blocking filesystem work: keep it off the async runtime threads.
     tokio::task::spawn_blocking(move || get_project_sessions_blocking(project_id))
         .await
@@ -1312,7 +1312,7 @@ pub async fn load_session_history(
         project_id
     );
     crate::security::validate_id("session id", &session_id)?;
-    crate::security::validate_id("project id", &project_id)?;
+    crate::security::validate_project_id(&project_id)?;
 
     let claude_dir = get_claude_dir().map_err(|e| e.to_string())?;
     let session_path = claude_dir
@@ -2186,7 +2186,7 @@ pub async fn fork_from_checkpoint(
     );
     crate::security::validate_id("session id", &new_session_id)?;
     crate::security::validate_id("session id", &session_id)?;
-    crate::security::validate_id("project id", &project_id)?;
+    crate::security::validate_project_id(&project_id)?;
     crate::security::validate_id("checkpoint id", &checkpoint_id)?;
 
     let claude_dir = get_claude_dir().map_err(|e| e.to_string())?;
