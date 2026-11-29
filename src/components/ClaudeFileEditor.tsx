@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react";
 import MDEditor from "@uiw/react-md-editor";
+import rehypeSanitize from "rehype-sanitize";
 import { motion } from "framer-motion";
 import { ArrowLeft, Save, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -153,6 +154,9 @@ export const ClaudeFileEditor: React.FC<ClaudeFileEditorProps> = ({
           ) : (
             <div className="h-full rounded-lg border border-border overflow-hidden shadow-sm" data-color-mode="dark">
               <MDEditor
+                // RatKnight fork: strip raw HTML/unsafe attributes from previews of
+                // untrusted markdown (CLAUDE.md from cloned repos, imported agents).
+                previewOptions={{ rehypePlugins: [[rehypeSanitize]] }}
                 value={content}
                 onChange={(val) => setContent(val || "")}
                 preview="edit"

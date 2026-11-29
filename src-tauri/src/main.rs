@@ -54,13 +54,37 @@ use tauri::Manager;
 #[cfg(target_os = "macos")]
 use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
 
+/// RatKnight fork: keep the app window on the app. Any other navigation (e.g.
+/// clicking a link in rendered markdown) is cancelled and, for http(s) links,
+/// opened in the default browser instead.
+fn navigation_guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("navigation-guard")
+        .on_navigation(|_webview, url| {
+            let internal = match (url.scheme(), url.host_str()) {
+                ("tauri", _) => true,
+                ("http" | "https", Some("tauri.localhost")) => true,
+                ("http", Some("localhost" | "127.0.0.1")) if cfg!(debug_assertions) => true,
+                _ => false,
+            };
+            if !internal {
+                log::warn!("Blocked in-app navigation to {}", url);
+                if matches!(url.scheme(), "http" | "https") {
+                    let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
+                }
+            }
+            internal
+        })
+        .build()
+}
+
 fn main() {
     // Initialize logger
     env_logger::init();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(navigation_guard())
         .setup(|app| {
             // Initialize agents database
             let conn = init_database(&app.handle()).expect("Failed to initialize agents database");

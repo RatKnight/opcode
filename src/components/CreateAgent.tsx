@@ -9,6 +9,7 @@ import { Toast, ToastContainer } from "@/components/ui/toast";
 import { api, type Agent } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import MDEditor from "@uiw/react-md-editor";
+import rehypeSanitize from "rehype-sanitize";
 import { type AgentIconName } from "./CCAgents";
 import { IconPicker, ICON_MAP } from "./IconPicker";
 
@@ -319,6 +320,9 @@ export const CreateAgent: React.FC<CreateAgentProps> = ({
               </div>
               <div className="rounded-md border border-border overflow-hidden" data-color-mode="dark">
                 <MDEditor
+                  // RatKnight fork: strip raw HTML/unsafe attributes from previews of
+                  // untrusted markdown (CLAUDE.md from cloned repos, imported agents).
+                  previewOptions={{ rehypePlugins: [[rehypeSanitize]] }}
                   value={systemPrompt}
                   onChange={(val) => setSystemPrompt(val || "")}
                   preview="edit"
