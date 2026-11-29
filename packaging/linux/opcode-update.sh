@@ -75,7 +75,7 @@ cd "$SRC"
 "$BUN" run build || fail "The frontend build failed (bun run build)."
 distrobox enter "$BOX" -- bash -c "cd '$SRC/src-tauri' && cargo test --lib --locked --quiet" \
   || fail "The Rust tests failed, so the update was not installed."
-distrobox enter "$BOX" -- bash -c "cd '$SRC/src-tauri' && cargo build --release --locked --bin opcode --features custom-protocol" \
+distrobox enter "$BOX" -- bash -c "cd '$SRC/src-tauri' && OPCODE_COMMIT='$target' cargo build --release --locked --bin opcode --features custom-protocol" \
   || fail "The Rust build failed (cargo build)."
 
 # --- install (atomic replace) ---------------------------------------------------

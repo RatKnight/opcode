@@ -6,4 +6,5 @@ pub mod permissions;
 pub mod proxy;
 pub mod slash_commands;
 pub mod storage;
+pub mod updates;
 pub mod usage;

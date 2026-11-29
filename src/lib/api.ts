@@ -1,6 +1,18 @@
 import { apiCall } from './apiAdapter';
 import type { HooksConfiguration } from '@/types/hooks';
 
+/** RatKnight fork: state of the opcode-update service */
+export interface UpdateStatus {
+  running: string | null;
+  installed: string | null;
+  latest: string | null;
+  changes: string[];
+  updating: boolean;
+  last_run_failed: boolean;
+  fetch_error: string | null;
+  log_path: string;
+}
+
 /** Process type for tracking in ProcessRegistry */
 export type ProcessType = 
   | { AgentRun: { agent_id: number; agent_name: string } }
@@ -1049,6 +1061,20 @@ export const api = {
   /** Open an http(s) link in the browser (Rust asks first for unknown sites). */
   async openExternal(url: string): Promise<void> {
     return apiCall("open_external_url", { url });
+  },
+
+  /**
+   * RatKnight fork: update button. Rust reports commits and starts the
+   * opcode-update systemd unit; the page passes no commands or paths.
+   */
+  async getUpdateStatus(fetch: boolean): Promise<UpdateStatus> {
+    return apiCall("get_update_status", { fetch });
+  },
+  async startUpdate(): Promise<void> {
+    return apiCall("start_update");
+  },
+  async restartApp(): Promise<void> {
+    return apiCall("restart_app");
   },
 
   /**

@@ -31,6 +31,7 @@ use commands::claude::{
     track_checkpoint_message, track_session_messages, update_checkpoint_settings,
     update_hooks_config, validate_hook_command, ClaudeProcessState,
 };
+use commands::updates::{get_update_status, restart_app, start_update};
 use commands::diagnostics::{
     clear_diagnostic_events, get_diagnostics_log_path, write_diagnostic_events,
 };
@@ -231,6 +232,10 @@ fn main() {
             write_diagnostic_events,
             clear_diagnostic_events,
             get_diagnostics_log_path,
+            // Update button (runs the opcode-update systemd unit)
+            get_update_status,
+            start_update,
+            restart_app,
             // Claude & Project Management
             list_projects,
             create_project,
