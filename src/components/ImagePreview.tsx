@@ -5,6 +5,9 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { motion, AnimatePresence } from "framer-motion";
 import { convertFileSrc } from "@tauri-apps/api/core";
 
+/** RatKnight fork: saved path of a pasted image -> data URL for its preview. */
+export const pastedPreviews = new Map<string, string>();
+
 interface ImagePreviewProps {
   /**
    * Array of image file paths to preview
@@ -62,6 +65,10 @@ export const ImagePreview: React.FC<ImagePreviewProps> = ({
     if (imagePath.startsWith('data:')) {
       return imagePath;
     }
+    // RatKnight fork: pasted images are saved in a hidden cache folder the
+    // asset protocol can't serve; show the in-memory copy instead.
+    const pasted = pastedPreviews.get(imagePath);
+    if (pasted) return pasted;
     // Otherwise, convert the file path
     return convertFileSrc(imagePath);
   };

@@ -1072,6 +1072,10 @@ export const api = {
   async getUpdateStatus(fetch: boolean): Promise<UpdateStatus> {
     return apiCall("get_update_status", { fetch });
   },
+  /** RatKnight fork: save a pasted image (data URL); returns its file path. */
+  async savePastedImage(data: string): Promise<string> {
+    return apiCall("save_pasted_image", { data });
+  },
   async startUpdate(): Promise<void> {
     return apiCall("start_update");
   },

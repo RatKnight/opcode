@@ -22,8 +22,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { TooltipProvider, TooltipSimple, Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip-modern";
 import { FilePicker } from "./FilePicker";
 import { SlashCommandPicker } from "./SlashCommandPicker";
-import { ImagePreview } from "./ImagePreview";
-import { type FileEntry, type SlashCommand } from "@/lib/api";
+import { ImagePreview, pastedPreviews } from "./ImagePreview";
+import { api, type FileEntry, type SlashCommand } from "@/lib/api";
 import { isTauriRuntime } from "@/lib/apiAdapter";
 import { isAnyElementVisible } from "@/lib/domVisibility";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -741,13 +741,24 @@ const FloatingPromptInputInner = (
         try {
           // Convert blob to base64
           const reader = new FileReader();
-          reader.onload = () => {
+          reader.onload = async () => {
             const base64Data = reader.result as string;
-            
-            // Add the base64 data URL directly to the prompt
+
+            // RatKnight fork: Rust saves the image to a file and the prompt
+            // gets its path (Claude can't read data URLs, and they're too big
+            // to pass to Claude Code).
+            let savedPath: string;
+            try {
+              savedPath = await api.savePastedImage(base64Data);
+            } catch (err) {
+              console.error('Failed to save pasted image:', err);
+              window.alert(`The image couldn't be pasted: ${err}`);
+              return;
+            }
+            pastedPreviews.set(savedPath, base64Data);
+
             setPrompt(currentPrompt => {
-              // Use the data URL directly as the image reference
-              const mention = `@"${base64Data}"`;
+              const mention = `@"${savedPath}"`;
               const newPrompt = currentPrompt + (currentPrompt.endsWith(' ') || currentPrompt === '' ? '' : ' ') + mention + ' ';
               
               // Focus the textarea and move cursor to end

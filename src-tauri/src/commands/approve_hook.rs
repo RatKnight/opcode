@@ -3,21 +3,27 @@
 //! Claude Code's `--allowedTools "Bash(...)"` rules do not match compound
 //! commands (pipes, `&&`, redirects), and `*` in them is a wildcard. So an
 //! approved command is instead remembered as the SHA-256 of its exact text,
-//! and each run gets a `PreToolUse` hook that calls this binary:
+//! and each run gets a `PermissionRequest` hook that calls this binary:
 //!
 //!     opcode --approve-hook <sha256>...
 //!
 //! It answers "allow" only for a Bash call whose command has one of those
-//! hashes, and otherwise says nothing, leaving Claude Code's normal checks in
-//! charge. Deny rules in settings still win. It reads only stdin and its
-//! arguments: there is no approval file to tamper with.
+//! hashes, and otherwise says nothing, leaving the call blocked. The event
+//! fires only when Claude Code would need permission, after any PreToolUse
+//! hook has had its say, so a command another hook rewrote does not inherit
+//! an approval. Deny rules still win.
+//!
+//! The hashes come from the chat's saved approvals; runs also carry deny
+//! rules that keep Claude's tools from editing that file or opcode's programs
+//! (see `permissions::protected_rules`). That limits accidents and simple
+//! tampering, not a command the user approves that does so itself.
 
 use std::io::Read;
 
 use sha2::{Digest, Sha256};
 
 pub const FLAG: &str = "--approve-hook";
-const ALLOW: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"Approved in opcode"}}"#;
+const ALLOW: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#;
 const MAX_INPUT: u64 = 1024 * 1024;
 
 pub fn hash(command: &str) -> String {
@@ -29,7 +35,7 @@ fn decide(input: &str, approved: &[String]) -> bool {
         return false;
     };
     let tool_input = &msg["tool_input"];
-    if msg["hook_event_name"] != "PreToolUse"
+    if msg["hook_event_name"] != "PermissionRequest"
         || msg["tool_name"] != "Bash"
         || tool_input["dangerouslyDisableSandbox"].as_bool().unwrap_or(false)
     {
@@ -56,22 +62,27 @@ pub fn run_if_requested() -> bool {
     true
 }
 
-/// The `--settings` JSON that installs the hook for one Claude run.
-pub fn settings_json(exe: &str, hashes: &[String]) -> Option<String> {
-    // The command is run by a shell: quote the path, and accept only hex.
-    if exe.contains('\'')
-        || hashes.is_empty()
-        || !hashes.iter().all(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
-    {
-        return None;
-    }
-    let command = format!("'{exe}' {FLAG} {}", hashes.join(" "));
-    Some(
-        serde_json::json!({"hooks": {"PreToolUse": [
+/// The `--settings` JSON for one Claude run: deny rules, plus the hook when
+/// there are approved commands. Returns None if the hook was needed but could
+/// not be built safely.
+pub fn settings_json(exe: Option<&str>, hashes: &[String], deny: &[String]) -> Option<String> {
+    let mut settings = serde_json::json!({"permissions": {"deny": deny}});
+    if !hashes.is_empty() {
+        // The command is run by a shell: quote the path, and accept only hex.
+        let exe = exe.filter(|e| !e.contains('\''))?;
+        if !hashes.iter().all(|h| is_hash(h)) {
+            return None;
+        }
+        let command = format!("'{exe}' {FLAG} {}", hashes.join(" "));
+        settings["hooks"] = serde_json::json!({"PermissionRequest": [
             {"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}
-        ]}})
-        .to_string(),
-    )
+        ]});
+    }
+    Some(settings.to_string())
+}
+
+pub fn is_hash(h: &str) -> bool {
+    h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Path of the installed program, even if an update replaced the running file.
@@ -89,7 +100,7 @@ mod tests {
     fn allows_only_the_exact_command() {
         let approved = vec![hash("cd /x && make | tee log")];
         let call = |tool: &str, cmd: &str, extra: bool| {
-            json!({"hook_event_name": "PreToolUse", "tool_name": tool,
+            json!({"hook_event_name": "PermissionRequest", "tool_name": tool,
                    "tool_input": {"command": cmd, "dangerouslyDisableSandbox": extra}})
             .to_string()
         };
@@ -105,8 +116,12 @@ mod tests {
     #[test]
     fn settings_refuse_unsafe_values() {
         let h = vec![hash("ls")];
-        assert!(settings_json("/home/u/bin/opcode", &h).unwrap().contains("--approve-hook"));
-        assert!(settings_json("/tmp/a'b", &h).is_none());
-        assert!(settings_json("/bin/opcode", &["x; id".to_string()]).is_none());
+        let deny = vec!["Edit(//x)".to_string()];
+        let ok = settings_json(Some("/home/u/bin/opcode"), &h, &deny).unwrap();
+        assert!(ok.contains("--approve-hook") && ok.contains("Edit(//x)"));
+        assert!(settings_json(Some("/tmp/a'b"), &h, &deny).is_none());
+        assert!(settings_json(Some("/bin/opcode"), &["x; id".to_string()], &deny).is_none());
+        let plain = settings_json(None, &[], &deny).unwrap();
+        assert!(plain.contains("Edit(//x)") && !plain.contains("hooks"));
     }
 }

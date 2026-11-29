@@ -32,6 +32,7 @@ use commands::claude::{
     update_hooks_config, validate_hook_command, ClaudeProcessState,
 };
 use commands::updates::{get_update_status, restart_app, start_update};
+use commands::pasted::save_pasted_image;
 use commands::diagnostics::{
     clear_diagnostic_events, get_diagnostics_log_path, write_diagnostic_events,
 };
@@ -240,6 +241,8 @@ fn main() {
             get_diagnostics_log_path,
             // Update button (runs the opcode-update systemd unit)
             get_update_status,
+            // Pasted images are saved by Rust, not embedded in the prompt
+            save_pasted_image,
             start_update,
             restart_app,
             // Claude & Project Management

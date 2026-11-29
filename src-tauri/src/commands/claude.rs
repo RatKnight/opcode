@@ -1357,6 +1357,8 @@ pub(crate) fn with_permission_mode(mut args: Vec<String>, full_permissions: bool
     if full_permissions {
         log::info!("Full permissions for this run: --dangerously-skip-permissions");
         args.push("--dangerously-skip-permissions".to_string());
+    } else {
+        super::permissions::push_settings(&mut args, &[]);
     }
     super::permissions::prompt_last(args)
 }

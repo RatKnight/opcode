@@ -5,6 +5,7 @@ pub mod claude;
 pub mod diagnostics;
 pub mod mcp;
 pub mod notify;
+pub mod pasted;
 pub mod permissions;
 pub mod proxy;
 pub mod slash_commands;

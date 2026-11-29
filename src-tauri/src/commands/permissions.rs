@@ -6,7 +6,7 @@
 //! - when Claude is denied, Rust records exactly what was blocked. The user
 //!   approves it through a native dialog (once, or for the rest of the chat).
 //!   On the next run, approved Bash commands are allowed by exact text through
-//!   a hook (see approve_hook.rs); other approvals are `--allowedTools` rules;
+//!   a PermissionRequest hook (see approve_hook.rs); other approvals are `--allowedTools` rules;
 //! - an appended system prompt asks Claude to check in the chat before changes.
 //!
 //! "full" mode adds `--dangerously-skip-permissions`; switching it on needs a
@@ -164,21 +164,22 @@ pub fn apply_args(mut args: Vec<String>, run: &RunPermissions) -> Vec<String> {
         args.push("acceptEdits".to_string());
         let mut rules = Vec::new();
         let mut hashes = Vec::new();
-        for entry in &run.allowed {
+        // Pasted images live in one private folder; let Claude read (only
+        // read) them, or a pasted screenshot would itself need approval.
+        if let Some(dir) = super::pasted::paste_dir().and_then(|d| d.to_str().map(str::to_string)) {
+            if rule_safe(&dir) && dir.starts_with('/') {
+                rules.push(format!("Read(/{dir}/**)"));
+            }
+        }
+        // The saved file could have been altered: use only entries of a shape
+        // this app itself creates.
+        for entry in run.allowed.iter().filter(|e| valid_entry(e)) {
             match entry.strip_prefix(EXACT_BASH) {
                 Some(hash) => hashes.push(hash.to_string()),
                 None => rules.push(entry.clone()),
             }
         }
-        if !hashes.is_empty() {
-            match approve_hook::exe_path().and_then(|exe| approve_hook::settings_json(&exe, &hashes)) {
-                Some(settings) => {
-                    args.push("--settings".to_string());
-                    args.push(settings);
-                }
-                None => log::error!("Could not set up the approval hook; commands stay blocked"),
-            }
-        }
+        push_settings(&mut args, &hashes);
         if !rules.is_empty() {
             args.push("--allowedTools".to_string());
             args.extend(rules);
@@ -186,6 +187,75 @@ pub fn apply_args(mut args: Vec<String>, run: &RunPermissions) -> Vec<String> {
     }
     prompt_last(args)
 }
+
+/// Add the `--settings` for a run that is not in full access.
+pub fn push_settings(args: &mut Vec<String>, hashes: &[String]) {
+    let deny = protected_rules();
+    let exe = approve_hook::exe_path();
+    let settings = approve_hook::settings_json(exe.as_deref(), hashes, &deny).or_else(|| {
+        log::error!("Could not set up the approval hook; commands stay blocked");
+        approve_hook::settings_json(None, &[], &deny)
+    });
+    if let Some(settings) = settings {
+        args.push("--settings".to_string());
+        args.push(settings);
+    }
+}
+
+/// Deny rules that keep Claude from editing opcode's own approval store,
+/// programs and updater, even where file edits are otherwise automatic
+/// (a project that is the home folder).
+fn protected_rules() -> Vec<String> {
+    let Some(home) = dirs::home_dir().and_then(|h| h.to_str().map(str::to_string)) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<String> = [
+        ".local/bin/opcode",
+        ".local/bin/opcode-update.sh",
+        ".local/bin/opcode-upstream-check.sh",
+        ".local/share/opcode-rat/**",
+        ".local/share/applications/opcode-rat.desktop",
+        ".config/systemd/user/opcode-*",
+    ]
+    .iter()
+    .map(|p| format!("{home}/{p}"))
+    .collect();
+    if let Some(dir) = FILE.get().and_then(|f| f.parent()).and_then(|d| d.to_str()) {
+        paths.push(format!("{dir}/**"));
+    }
+    paths.iter().map(|p| format!("Edit(/{p})")).collect()
+}
+
+/// Is this an approval of a form `rule_for` produces?
+fn valid_entry(entry: &str) -> bool {
+    if let Some(hash) = entry.strip_prefix(EXACT_BASH) {
+        return approve_hook::is_hash(hash);
+    }
+    let Some((tool, rest)) = entry.split_once('(') else {
+        // A bare tool name: never one of the tools that need a narrow form.
+        return !entry.is_empty()
+            && entry.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !NARROW_OR_NEVER.contains(&entry);
+    };
+    let Some(body) = rest.strip_suffix(')') else {
+        return false;
+    };
+    match tool {
+        "Bash" => rule_safe(body), // saved by earlier versions
+        "WebFetch" => body.strip_prefix("domain:").is_some_and(rule_safe),
+        "Edit" | "Read" => {
+            body.starts_with("//") && body.len() > 3 && !body.contains(['(', ')', ',', '\n'])
+                && !body.starts_with("//**")
+        }
+        _ => false,
+    }
+}
+
+/// Tools never approved by name alone.
+const NARROW_OR_NEVER: [&str; 11] = [
+    "Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "Read", "Glob", "Grep", "WebFetch",
+    "Monitor", "PowerShell",
+];
 
 /// Move the `-p` prompt to the end, after `--`, so a prompt (or task) that
 /// starts with `-` can never be read as an option, and variadic flags like
@@ -240,13 +310,46 @@ fn rule_safe(text: &str) -> bool {
         && !text.contains(":*")
 }
 
+/// A command as shown to the user. Anything outside plain ASCII is spelled
+/// out, so look-alike or invisible characters can't disguise it. Further
+/// lines and wrapped parts are marked, so one command can't pose as two items
+/// and a long line can't run off the screen.
+fn bash_summary(cmd: &str) -> String {
+    let mut out = String::from("Run: ");
+    for (n, line) in cmd.split('\n').enumerate() {
+        if n > 0 {
+            out.push_str("\n  │ ");
+        }
+        let mut width = 0;
+        for c in line.chars() {
+            let piece = if c.is_ascii() { c.to_string() } else { format!("[U+{:04X}]", c as u32) };
+            if width + piece.len() > 90 {
+                out.push_str("\n  ┆ ");
+                width = 0;
+            }
+            width += piece.len();
+            out.push_str(&piece);
+        }
+    }
+    out
+}
+
 fn rule_for(tool_name: &str, input: &serde_json::Value) -> (Option<String>, String) {
+    let (rule, summary) = rule_and_summary(tool_name, input);
+    if tool_name == "Bash" {
+        return (rule, summary);
+    }
+    // One line each: a newline in a URL or path must not forge another item.
+    let summary = summary.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    (rule, summary)
+}
+
+fn rule_and_summary(tool_name: &str, input: &serde_json::Value) -> (Option<String>, String) {
     let s = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     match tool_name {
         "Bash" => {
             let cmd = s("command");
-            // Later lines are marked, so one command can't pose as two items.
-            let shown = format!("Run: {}", cmd.replace('\n', "\n    │ "));
+            let shown = bash_summary(&cmd);
             let unsandboxed = input.get("dangerouslyDisableSandbox").and_then(|v| v.as_bool());
             if showable(&cmd) && unsandboxed != Some(true) {
                 (Some(format!("{EXACT_BASH}{}", approve_hook::hash(&cmd))), shown)
@@ -303,6 +406,8 @@ fn rule_for(tool_name: &str, input: &serde_json::Value) -> (Option<String>, Stri
                 None => (None, format!("{tool_name}: {}", if path.is_empty() { "(no folder given)" } else { &path })),
             }
         }
+        // These run shell commands, so approving them by name would be broad.
+        name @ ("Monitor" | "PowerShell") => (None, format!("Use {name}")),
         // Other tools have no narrower rule form; approve the tool by name.
         other if !other.is_empty() && other.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
             (Some(other.to_string()), format!("Use the {other} tool (any input)"))
@@ -370,6 +475,13 @@ pub fn observe(run: &RunPermissions, msg: &serde_json::Value) {
             }
         }
     });
+}
+
+fn hooks_disabled() -> bool {
+    dirs::home_dir()
+        .and_then(|h| fs::read_to_string(h.join(".claude/settings.json")).ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .is_some_and(|v| v["disableAllHooks"] == true)
 }
 
 #[derive(Debug, Serialize)]
@@ -462,6 +574,9 @@ pub async fn approve_denied_tools(
             "These requests can't be approved exactly (protected files, hidden control characters, or paths with wildcard characters). Turn on full access for this chat if you want Claude to do them, or run them yourself."
                 .to_string(),
         );
+    }
+    if approvable.iter().any(|d| d.tool_name == "Bash") && hooks_disabled() {
+        return Err("Approving commands needs hooks, and \"disableAllHooks\" is on in ~/.claude/settings.json. Remove it, or turn on full access for this chat.".to_string());
     }
     let mut text = String::from("Claude was blocked from:\n\n");
     for d in &approvable {
@@ -570,8 +685,31 @@ mod tests {
             allowed: vec![format!("{EXACT_BASH}{}", approve_hook::hash("a | b"))],
         };
         let a = apply_args(vec![], &run);
-        assert!(a.iter().any(|x| x == "--settings"));
-        assert!(!a.iter().any(|x| x == "--allowedTools"));
-        assert!(!a.iter().any(|x| x.starts_with(EXACT_BASH)));
+        let at = a.iter().position(|x| x == "--settings").unwrap();
+        assert!(a[at + 1].contains("PermissionRequest") && a[at + 1].contains("opcode-rat"));
+        assert!(!a.iter().any(|x| x.starts_with("Bash") || x.starts_with(EXACT_BASH)));
+    }
+
+    #[test]
+    fn tampered_entries_are_ignored() {
+        for bad in ["Bash", "Write", "Monitor", "Bash(*)", "Bash(rm *)", "Edit(//**)", "Read(rel)",
+                    "BashExact:x", "mcp__a, Bash", "--dangerously-skip-permissions"] {
+            assert!(!valid_entry(bad), "{bad}");
+        }
+        let exact = format!("{EXACT_BASH}{}", approve_hook::hash("ls"));
+        for good in [exact.as_str(), "Bash(git status)", "Edit(//srv/p/a.rs)",
+                     "Read(//srv/p/**)", "WebFetch(domain:docs.rs)", "mcp__x__y"] {
+            assert!(valid_entry(good), "{good}");
+        }
+    }
+
+    #[test]
+    fn summaries_cannot_disguise_commands() {
+        let shown = bash_summary("echo ok\u{2800}#; rm x\nsecond");
+        assert!(shown.contains("[U+2800]") && shown.contains("\n  │ second"), "{shown}");
+        assert!(bash_summary(&"a".repeat(200)).lines().all(|l| l.chars().count() <= 95));
+        let url = serde_json::json!({"url": "https://a.com/\n• Run: ls"});
+        assert!(!rule_for("WebFetch", &url).1.contains('\n'));
+        assert_eq!(rule_for("Monitor", &serde_json::json!({})).0, None);
     }
 }
