@@ -85,6 +85,12 @@ fn navigation_guard() -> tauri::plugin::TauriPlugin<tauri::Wry> {
 }
 
 fn main() {
+    // RatKnight fork: when Claude Code runs this binary as the approval hook,
+    // answer and exit without starting the app.
+    if commands::approve_hook::run_if_requested() {
+        return;
+    }
+
     // Initialize logger
     env_logger::init();
 

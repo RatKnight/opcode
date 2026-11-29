@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod approve_hook;
 pub mod children;
 pub mod claude;
 pub mod diagnostics;

@@ -4,8 +4,9 @@
 //! - `--permission-mode acceptEdits`: file edits inside the project go through;
 //! - anything else not allowed by ~/.claude/settings.json is denied;
 //! - when Claude is denied, Rust records exactly what was blocked. The user
-//!   approves it through a native dialog (once, or for the rest of the chat),
-//!   and the approved rules are passed as `--allowedTools` on the next run;
+//!   approves it through a native dialog (once, or for the rest of the chat).
+//!   On the next run, approved Bash commands are allowed by exact text through
+//!   a hook (see approve_hook.rs); other approvals are `--allowedTools` rules;
 //! - an appended system prompt asks Claude to check in the chat before changes.
 //!
 //! "full" mode adds `--dangerously-skip-permissions`; switching it on needs a
@@ -19,6 +20,8 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
+
+use super::approve_hook;
 
 /// Standing instruction added to every chat.
 pub const ASK_BEFORE_CHANGES_PROMPT: &str = "\
@@ -36,15 +39,16 @@ as a change, ask.";
 pub struct ChatPermissions {
     /// "standard" or "full"
     pub mode: String,
-    /// `--allowedTools` rules approved for the rest of this chat.
+    /// Approvals for the rest of this chat: `--allowedTools` rules, or
+    /// `BashExact:<sha256>` for one exact Bash command.
     pub allowed: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Denial {
     pub tool_name: String,
-    /// `--allowedTools` rule that allows exactly this call, or None when no
-    /// rule can be that narrow (then only full access can allow it).
+    /// Approval entry that allows exactly this call, or None when no
+    /// approval can be that narrow (then only full access can allow it).
     pub rule: Option<String>,
     pub summary: String,
 }
@@ -158,9 +162,26 @@ pub fn apply_args(mut args: Vec<String>, run: &RunPermissions) -> Vec<String> {
     } else {
         args.push("--permission-mode".to_string());
         args.push("acceptEdits".to_string());
-        if !run.allowed.is_empty() {
+        let mut rules = Vec::new();
+        let mut hashes = Vec::new();
+        for entry in &run.allowed {
+            match entry.strip_prefix(EXACT_BASH) {
+                Some(hash) => hashes.push(hash.to_string()),
+                None => rules.push(entry.clone()),
+            }
+        }
+        if !hashes.is_empty() {
+            match approve_hook::exe_path().and_then(|exe| approve_hook::settings_json(&exe, &hashes)) {
+                Some(settings) => {
+                    args.push("--settings".to_string());
+                    args.push(settings);
+                }
+                None => log::error!("Could not set up the approval hook; commands stay blocked"),
+            }
+        }
+        if !rules.is_empty() {
             args.push("--allowedTools".to_string());
-            args.extend(run.allowed.iter().cloned());
+            args.extend(rules);
         }
     }
     prompt_last(args)
@@ -188,6 +209,18 @@ fn drop_default_model(args: &mut Vec<String>) {
     }
 }
 
+/// Prefix of an approval for one exact Bash command.
+const EXACT_BASH: &str = "BashExact:";
+
+/// The dialog can show this command faithfully: no control characters other
+/// than newline and tab, and no look-alike (non-ASCII) spaces.
+fn showable(cmd: &str) -> bool {
+    !cmd.trim().is_empty()
+        && !cmd.chars().any(|c| {
+            (c.is_control() && !matches!(c, '\n' | '\t')) || (c.is_whitespace() && !c.is_ascii())
+        })
+}
+
 /// An absolute, rule-safe path that is not in a protected folder.
 fn abs_rule_path(path: &str) -> Option<String> {
     let p = std::path::Path::new(path);
@@ -212,10 +245,11 @@ fn rule_for(tool_name: &str, input: &serde_json::Value) -> (Option<String>, Stri
     match tool_name {
         "Bash" => {
             let cmd = s("command");
-            let shown = format!("Run: {cmd}");
-            let trimmed = cmd.trim();
-            if rule_safe(trimmed) {
-                (Some(format!("Bash({trimmed})")), shown)
+            // Later lines are marked, so one command can't pose as two items.
+            let shown = format!("Run: {}", cmd.replace('\n', "\n    │ "));
+            let unsandboxed = input.get("dangerouslyDisableSandbox").and_then(|v| v.as_bool());
+            if showable(&cmd) && unsandboxed != Some(true) {
+                (Some(format!("{EXACT_BASH}{}", approve_hook::hash(&cmd))), shown)
             } else {
                 (None, shown)
             }
@@ -425,7 +459,7 @@ pub async fn approve_denied_tools(
         denials.iter().partition(|d| d.rule.is_some());
     if approvable.is_empty() {
         return Err(
-            "These requests can't be allowed by an exact rule (they use wildcards, brackets, several lines or protected files). Turn on full access for this chat if you want Claude to do them, or run them yourself."
+            "These requests can't be approved exactly (protected files, hidden control characters, or paths with wildcard characters). Turn on full access for this chat if you want Claude to do them, or run them yourself."
                 .to_string(),
         );
     }
@@ -492,10 +526,14 @@ mod tests {
     #[test]
     fn rules() {
         let r = |t: &str, v: serde_json::Value| rule_for(t, &v).0;
-        assert_eq!(r("Bash", json!({"command": "git status"})).as_deref(), Some("Bash(git status)"));
-        for bad in ["rm -rf *", "npm:*", "x) Bash(*", "a\nb", "echo `id`", "a, b"] {
-            assert_eq!(r("Bash", json!({"command": bad})), None, "{bad}");
+        for cmd in ["git status", "cd /x && make | tee log", "rm -rf *", "a\nb", "echo \"a (b)\""] {
+            let want = format!("BashExact:{}", approve_hook::hash(cmd));
+            assert_eq!(r("Bash", json!({"command": cmd})), Some(want), "{cmd}");
         }
+        for bad in ["", "a\rb", "a\u{1b}[2Kb", "rm a\u{a0}b"] {
+            assert_eq!(r("Bash", json!({"command": bad})), None, "{bad:?}");
+        }
+        assert_eq!(r("Bash", json!({"command": "ls", "dangerouslyDisableSandbox": true})), None);
         assert_eq!(r("WebFetch", json!({"url": "https://docs.rs/x?y"})).as_deref(), Some("WebFetch(domain:docs.rs)"));
         assert_eq!(r("WebFetch", json!({"url": "docs.rs"})), None);
         assert_eq!(r("Edit", json!({"file_path": "/srv/p/a.rs"})).as_deref(), Some("Edit(//srv/p/a.rs)"));
@@ -521,5 +559,19 @@ mod tests {
         let a = apply_args(vec![], &run);
         assert!(a.iter().any(|x| x == "--dangerously-skip-permissions"));
         assert!(!a.iter().any(|x| x == "--allowedTools"));
+    }
+
+    #[test]
+    fn exact_approvals_become_a_hook_not_a_rule() {
+        let run = RunPermissions {
+            session_key: None,
+            project_path: "/p".into(),
+            full: false,
+            allowed: vec![format!("{EXACT_BASH}{}", approve_hook::hash("a | b"))],
+        };
+        let a = apply_args(vec![], &run);
+        assert!(a.iter().any(|x| x == "--settings"));
+        assert!(!a.iter().any(|x| x == "--allowedTools"));
+        assert!(!a.iter().any(|x| x.starts_with(EXACT_BASH)));
     }
 }

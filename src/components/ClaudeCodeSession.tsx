@@ -10,7 +10,10 @@ import {
   Hash,
   Wrench,
   Shield,
-  ShieldAlert
+  ShieldAlert,
+  ArrowDown,
+  ListCollapse,
+  ListTree
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -178,12 +181,38 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
     return null;
   }, [session, extractedSessionInfo, projectPath]);
 
+  // RatKnight fork: compact view hides the per-turn "System initialized" and
+  // "Execution Complete" cards (failures still show). Remembered per viewer.
+  const [compactView, setCompactView] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('opcode.compactView') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const toggleCompactView = () => {
+    setCompactView((v) => {
+      try {
+        localStorage.setItem('opcode.compactView', String(!v));
+      } catch {
+        /* ignore */
+      }
+      return !v;
+    });
+  };
+
   // Filter out messages that shouldn't be displayed
   const displayableMessages = useMemo(() => {
     return messages.filter((message, index) => {
       // Skip meta messages that don't have meaningful content
       if (message.isMeta && !message.leafUuid && !message.summary) {
         return false;
+      }
+      if (compactView) {
+        if (message.type === "system" && message.subtype === "init") return false;
+        if (message.type === "result" && !message.is_error && !message.subtype?.includes("error")) {
+          return false;
+        }
       }
 
       // Skip user messages that only contain tool results that are already displayed
@@ -239,7 +268,7 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
       }
       return true;
     });
-  }, [messages]);
+  }, [messages, compactView]);
 
   const rowVirtualizer = useVirtualizer({
     count: displayableMessages.length,
@@ -284,8 +313,32 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
     onStreamingChange?.(isLoading, claudeSessionId);
   }, [isLoading, claudeSessionId, onStreamingChange]);
 
+  // RatKnight fork: only follow new messages while the view is at the bottom.
+  // Scrolling up to read stops the auto-scroll; it resumes at the bottom.
+  const stickToBottomRef = useRef(true);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  const handleMessagesScroll = () => {
+    const el = parentRef.current;
+    if (!el) return;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    stickToBottomRef.current = atBottom;
+    if (atBottom) setShowJumpToLatest(false);
+  };
+  const jumpToLatest = () => {
+    stickToBottomRef.current = true;
+    setShowJumpToLatest(false);
+    const el = parentRef.current;
+    if (!el || displayableMessages.length === 0) return;
+    rowVirtualizer.scrollToIndex(displayableMessages.length - 1, { align: 'end', behavior: 'auto' });
+    requestAnimationFrame(() => el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' }));
+  };
+
   // Auto-scroll to bottom when new messages arrive
   useEffect(() => {
+    if (displayableMessages.length > 0 && !stickToBottomRef.current) {
+      setShowJumpToLatest(true);
+      return;
+    }
     if (displayableMessages.length > 0) {
       // Use a more precise scrolling method to ensure content is fully visible
       setTimeout(() => {
@@ -493,9 +546,16 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
     }
   };
 
+  const [approveError, setApproveError] = useState<string | null>(null);
+  useEffect(() => setApproveError(null), [permissionDenials]);
+
   const handleApproveDenied = async (scope: 'once' | 'chat') => {
     const sid = currentSessionId();
-    if (!sid) return;
+    if (!sid) {
+      setApproveError("This chat has no session id yet, so there's nothing to approve. Send your message again.");
+      return;
+    }
+    setApproveError(null);
     setApproving(true);
     try {
       // Rust shows exactly what was blocked in a native dialog.
@@ -506,8 +566,9 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
         lastModelRef.current,
       );
     } catch (err) {
-      const msg = typeof err === 'string' ? err : err instanceof Error ? err.message : '';
-      if (msg && !msg.startsWith('Cancelled')) setError(msg);
+      const msg = typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
+      // Show the reason inside the banner so the click never looks ignored.
+      if (msg && !msg.startsWith('Cancelled')) setApproveError(msg);
       console.warn('Approval not given:', err);
     } finally {
       setApproving(false);
@@ -516,7 +577,10 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
 
   const handleSendPrompt = async (prompt: string, model: ModelId) => {
     console.log('[ClaudeCodeSession] handleSendPrompt called with:', { prompt, model, projectPath, claudeSessionId, effectiveSession });
-    
+    // Sending a message means you want to follow the reply.
+    stickToBottomRef.current = true;
+    setShowJumpToLatest(false);
+
     if (!projectPath) {
       setError("Please select a project directory first");
       return;
@@ -1281,6 +1345,7 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
   const messagesList = (
     <div
       ref={parentRef}
+      onScroll={handleMessagesScroll}
       className="flex-1 overflow-y-auto relative pb-20"
       style={{
         contain: 'strict',
@@ -1321,6 +1386,20 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
         </AnimatePresence>
       </div>
 
+      {/* RatKnight fork: shown when new messages arrive while you're scrolled up */}
+      {showJumpToLatest && (
+        <div className="sticky bottom-24 z-10 flex justify-center pointer-events-none">
+          <Button
+            size="sm"
+            onClick={jumpToLatest}
+            className="pointer-events-auto shadow-lg gap-1.5"
+          >
+            <ArrowDown className="h-3.5 w-3.5" />
+            New messages
+          </Button>
+        </div>
+      )}
+
       {/* Loading indicator under the latest message */}
       {isLoading && (
         <motion.div
@@ -1351,6 +1430,17 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
               Dismiss
             </Button>
           </div>
+          {isLoading && (
+            <div className="text-xs opacity-80">Wait for Claude to finish this reply, then approve.</div>
+          )}
+          {approveError && (
+            <div className="space-y-2 border-t border-amber-500/30 pt-2">
+              <div>{approveError}</div>
+              <Button size="sm" variant="outline" onClick={handleTogglePermMode}>
+                Turn on full access for this chat
+              </Button>
+            </div>
+          )}
         </div>
       )}
 
@@ -1670,6 +1760,22 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
                       align="end"
                     />
                   )}
+                  <TooltipSimple
+                    content={compactView
+                      ? "Compact view: setup and 'Execution Complete' cards are hidden. Click to show everything."
+                      : "Showing everything. Click for compact view."}
+                    side="top"
+                  >
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      aria-pressed={compactView}
+                      onClick={toggleCompactView}
+                      className="h-8 px-2 text-muted-foreground hover:text-foreground"
+                    >
+                      {compactView ? <ListCollapse className="h-3.5 w-3.5" /> : <ListTree className="h-3.5 w-3.5" />}
+                    </Button>
+                  </TooltipSimple>
                   <TooltipSimple
                     content={permMode === 'full'
                       ? "Full access: nothing is blocked (Claude is still told to ask first). Click to go back to approvals."
