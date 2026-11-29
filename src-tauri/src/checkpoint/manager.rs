@@ -450,6 +450,13 @@ impl CheckpointManager {
 
     /// Restore a checkpoint
     pub async fn restore_checkpoint(&self, checkpoint_id: &str) -> Result<CheckpointResult> {
+        // RatKnight fork: restore is disabled until it is rewritten. Upstream's
+        // version deletes every project file missing from the checkpoint
+        // (including files that simply never changed) and restores binary
+        // files as empty text.
+        let _ = checkpoint_id;
+        anyhow::bail!("Checkpoint restore is temporarily disabled in this build (it could delete or blank project files).");
+        #[allow(unreachable_code)]
         // Load checkpoint data
         let (checkpoint, file_snapshots, messages) =
             self.storage
