@@ -1028,22 +1028,43 @@ export const api = {
   /**
    * Executes a new interactive Claude Code session with streaming output
    */
-  async executeClaudeCode(projectPath: string, prompt: string, model: string, fullPermissions = true): Promise<void> {
-    return apiCall("execute_claude_code", { projectPath, prompt, model, fullPermissions });
+  async executeClaudeCode(projectPath: string, prompt: string, model: string): Promise<void> {
+    return apiCall("execute_claude_code", { projectPath, prompt, model });
   },
 
   /**
    * Continues an existing Claude Code conversation with streaming output
    */
-  async continueClaudeCode(projectPath: string, prompt: string, model: string, fullPermissions = true): Promise<void> {
-    return apiCall("continue_claude_code", { projectPath, prompt, model, fullPermissions });
+  async continueClaudeCode(projectPath: string, prompt: string, model: string): Promise<void> {
+    return apiCall("continue_claude_code", { projectPath, prompt, model });
   },
 
   /**
    * Resumes an existing Claude Code session by ID with streaming output
    */
-  async resumeClaudeCode(projectPath: string, sessionId: string, prompt: string, model: string, fullPermissions = true): Promise<void> {
-    return apiCall("resume_claude_code", { projectPath, sessionId, prompt, model, fullPermissions });
+  async resumeClaudeCode(projectPath: string, sessionId: string, prompt: string, model: string): Promise<void> {
+    return apiCall("resume_claude_code", { projectPath, sessionId, prompt, model });
+  },
+
+  /**
+   * RatKnight fork: per-chat permissions held in the Rust backend.
+   */
+  async getChatPermissions(sessionId: string | null): Promise<{
+    mode: string;
+    allowed: string[];
+    denials: { tool_name: string; rule: string; summary: string }[];
+  }> {
+    return apiCall("get_chat_permissions", { sessionId });
+  },
+
+  /** Turning full access on shows a native confirmation dialog. */
+  async setChatFullAccess(sessionId: string | null, projectPath: string, enabled: boolean): Promise<string> {
+    return apiCall("set_chat_full_access", { sessionId, projectPath, enabled });
+  },
+
+  /** Shows the blocked tool calls in a native dialog; returns what was approved. */
+  async approveDeniedTools(sessionId: string, scope: "once" | "chat"): Promise<string[]> {
+    return apiCall("approve_denied_tools", { sessionId, scope });
   },
 
   /**
@@ -1709,13 +1730,8 @@ export const api = {
    * @param query - SQL query string
    * @returns Promise resolving to query result
    */
-  async storageExecuteSql(query: string): Promise<any> {
-    try {
-      return await apiCall<any>("storage_execute_sql", { query });
-    } catch (error) {
-      console.error("Failed to execute SQL:", error);
-      throw error;
-    }
+  async storageExecuteSql(_query: string): Promise<any> {
+    throw new Error("Raw SQL is disabled in this build");
   },
 
   /**

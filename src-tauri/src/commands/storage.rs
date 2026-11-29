@@ -37,15 +37,6 @@ pub struct TableData {
     pub total_pages: i64,
 }
 
-/// SQL query result
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct QueryResult {
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<JsonValue>>,
-    pub rows_affected: Option<i64>,
-    pub last_insert_rowid: Option<i64>,
-}
-
 /// List all tables in the database
 #[tauri::command]
 pub async fn storage_list_tables(db: State<'_, AgentDb>) -> Result<Vec<TableInfo>, String> {
@@ -243,6 +234,12 @@ pub async fn storage_update_row(
         return Err("Invalid table name".to_string());
     }
 
+    check_writable(&tableName)?;
+    if updates.is_empty() || primaryKeyValues.is_empty() {
+        return Err("Nothing to update".to_string());
+    }
+    check_columns(&conn, &tableName, updates.keys().chain(primaryKeyValues.keys()))?;
+
     // Build UPDATE query
     let set_clauses: Vec<String> = updates
         .keys()
@@ -301,6 +298,12 @@ pub async fn storage_delete_row(
         return Err("Invalid table name".to_string());
     }
 
+    check_writable(&tableName)?;
+    if primaryKeyValues.is_empty() {
+        return Err("A primary key is required to delete a row".to_string());
+    }
+    check_columns(&conn, &tableName, primaryKeyValues.keys())?;
+
     // Build DELETE query
     let where_clauses: Vec<String> = primaryKeyValues
         .keys()
@@ -345,6 +348,12 @@ pub async fn storage_insert_row(
         return Err("Invalid table name".to_string());
     }
 
+    check_writable(&tableName)?;
+    if values.is_empty() {
+        return Err("No values to insert".to_string());
+    }
+    check_columns(&conn, &tableName, values.keys())?;
+
     // Build INSERT query
     let columns: Vec<&String> = values.keys().collect();
     let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("?{}", i)).collect();
@@ -376,80 +385,17 @@ pub async fn storage_insert_row(
     Ok(conn.last_insert_rowid())
 }
 
-/// Execute a raw SQL query
-#[tauri::command]
-pub async fn storage_execute_sql(
-    db: State<'_, AgentDb>,
-    query: String,
-) -> Result<QueryResult, String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-
-    // Check if it's a SELECT query
-    let is_select = query.trim().to_uppercase().starts_with("SELECT");
-
-    if is_select {
-        // Handle SELECT queries
-        let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
-        let column_count = stmt.column_count();
-
-        // Get column names
-        let columns: Vec<String> = (0..column_count)
-            .map(|i| stmt.column_name(i).unwrap_or("").to_string())
-            .collect();
-
-        // Execute query and collect results
-        let rows: Vec<Vec<JsonValue>> = stmt
-            .query_map([], |row| {
-                let mut row_values = Vec::new();
-                for i in 0..column_count {
-                    let value = match row.get_ref(i)? {
-                        ValueRef::Null => JsonValue::Null,
-                        ValueRef::Integer(n) => JsonValue::Number(serde_json::Number::from(n)),
-                        ValueRef::Real(f) => {
-                            if let Some(n) = serde_json::Number::from_f64(f) {
-                                JsonValue::Number(n)
-                            } else {
-                                JsonValue::String(f.to_string())
-                            }
-                        }
-                        ValueRef::Text(s) => {
-                            JsonValue::String(String::from_utf8_lossy(s).to_string())
-                        }
-                        ValueRef::Blob(b) => JsonValue::String(base64::Engine::encode(
-                            &base64::engine::general_purpose::STANDARD,
-                            b,
-                        )),
-                    };
-                    row_values.push(value);
-                }
-                Ok(row_values)
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<SqliteResult<Vec<_>>>()
-            .map_err(|e| e.to_string())?;
-
-        Ok(QueryResult {
-            columns,
-            rows,
-            rows_affected: None,
-            last_insert_rowid: None,
-        })
-    } else {
-        // Handle non-SELECT queries (INSERT, UPDATE, DELETE, etc.)
-        let rows_affected = conn.execute(&query, []).map_err(|e| e.to_string())?;
-
-        Ok(QueryResult {
-            columns: vec![],
-            rows: vec![],
-            rows_affected: Some(rows_affected as i64),
-            last_insert_rowid: Some(conn.last_insert_rowid()),
-        })
-    }
-}
 
 /// Reset the entire database (with confirmation)
 #[tauri::command]
 pub async fn storage_reset_database(app: AppHandle) -> Result<(), String> {
+    crate::security::require_confirm(
+        &app,
+        "Reset opcode's database?",
+        "This deletes all agents, agent run history and opcode settings. It cannot be undone.",
+        "Delete everything",
+    )
+    .await?;
     {
         // Drop all existing tables within a scoped block
         let db_state = app.state::<AgentDb>();
@@ -495,6 +441,39 @@ pub async fn storage_reset_database(app: AppHandle) -> Result<(), String> {
 }
 
 /// Helper function to validate table name exists
+/// RatKnight fork: table/column names are pasted into SQL, so every column the
+/// webview names must be a real column of that table.
+fn check_columns<'a>(
+    conn: &Connection,
+    table_name: &str,
+    columns: impl IntoIterator<Item = &'a String>,
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM pragma_table_info(?1)")
+        .map_err(|e| e.to_string())?;
+    let known: Vec<String> = stmt
+        .query_map(params![table_name], |row| row.get(0))
+        .map_err(|e| e.to_string())?
+        .filter_map(|r| r.ok())
+        .collect();
+    for c in columns {
+        if !known.iter().any(|k| k == c) {
+            return Err(format!("Unknown column: {}", c));
+        }
+    }
+    Ok(())
+}
+
+/// RatKnight fork: `app_settings` holds the Claude binary path and proxy
+/// settings, which have their own (confirmed) commands. The generic table
+/// editor may not write it.
+fn check_writable(table_name: &str) -> Result<(), String> {
+    if table_name == "app_settings" {
+        return Err("app_settings can only be changed from Settings".to_string());
+    }
+    Ok(())
+}
+
 fn is_valid_table_name(conn: &Connection, table_name: &str) -> Result<bool, String> {
     let count: i64 = conn
         .query_row(

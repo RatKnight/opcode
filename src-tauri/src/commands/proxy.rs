@@ -129,14 +129,14 @@ pub fn apply_proxy_settings(settings: &ProxySettings) {
     // Set proxy environment variables (uppercase is standard)
     if let Some(http_proxy) = &settings.http_proxy {
         if !http_proxy.is_empty() {
-            log::info!("Setting HTTP_PROXY={}", http_proxy);
+            log::info!("Setting HTTP_PROXY={}", crate::security::redact(&http_proxy));
             std::env::set_var("HTTP_PROXY", http_proxy);
         }
     }
 
     if let Some(https_proxy) = &settings.https_proxy {
         if !https_proxy.is_empty() {
-            log::info!("Setting HTTPS_PROXY={}", https_proxy);
+            log::info!("Setting HTTPS_PROXY={}", crate::security::redact(&https_proxy));
             std::env::set_var("HTTPS_PROXY", https_proxy);
         }
     }
@@ -147,7 +147,7 @@ pub fn apply_proxy_settings(settings: &ProxySettings) {
 
     if let Some(all_proxy) = &settings.all_proxy {
         if !all_proxy.is_empty() {
-            log::info!("Setting ALL_PROXY={}", all_proxy);
+            log::info!("Setting ALL_PROXY={}", crate::security::redact(&all_proxy));
             std::env::set_var("ALL_PROXY", all_proxy);
         }
     }
@@ -156,7 +156,7 @@ pub fn apply_proxy_settings(settings: &ProxySettings) {
     log::info!("Current proxy environment variables:");
     for (key, value) in std::env::vars() {
         if key.contains("PROXY") || key.contains("proxy") {
-            log::info!("  {}={}", key, value);
+            log::info!("  {}={}", key, crate::security::redact(&value));
         }
     }
 }

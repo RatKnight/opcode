@@ -284,6 +284,12 @@ pub(crate) fn session_jsonl_path(
     project_path: &str,
     session_id: &str,
 ) -> PathBuf {
+    // A session id with separators would escape the projects folder.
+    let session_id = if crate::security::validate_id("session id", session_id).is_ok() {
+        session_id
+    } else {
+        "invalid-session-id"
+    };
     projects_dir
         .join(encode_project_path(project_path))
         .join(format!("{}.jsonl", session_id))
@@ -628,6 +634,12 @@ pub async fn list_projects() -> Result<Vec<Project>, String> {
         .map_err(|e| format!("Failed to list projects: {}", e))?
 }
 
+/// Paths of all projects Claude Code has sessions for (RatKnight fork: used to
+/// pre-approve project folders).
+pub(crate) fn known_project_paths() -> Result<Vec<String>, String> {
+    Ok(list_projects_blocking()?.into_iter().map(|p| p.path).collect())
+}
+
 fn list_projects_blocking() -> Result<Vec<Project>, String> {
     log::info!("Listing projects from ~/.claude/projects");
 
@@ -730,8 +742,12 @@ fn list_projects_blocking() -> Result<Vec<Project>, String> {
 
 /// Creates a new project for the given directory path
 #[tauri::command]
-pub async fn create_project(path: String) -> Result<Project, String> {
+pub async fn create_project(app: AppHandle, path: String) -> Result<Project, String> {
     log::info!("Creating project for path: {}", path);
+    let path = crate::security::approved_project(&app, &path)
+        .await?
+        .to_string_lossy()
+        .into_owned();
 
     // Encode the path to create a project ID
     let project_id = encode_project_path(&path);
@@ -778,6 +794,7 @@ pub async fn create_project(path: String) -> Result<Project, String> {
 /// Gets sessions for a specific project
 #[tauri::command]
 pub async fn get_project_sessions(project_id: String) -> Result<Vec<Session>, String> {
+    crate::security::validate_id("project id", &project_id)?;
     // Blocking filesystem work: keep it off the async runtime threads.
     tokio::task::spawn_blocking(move || get_project_sessions_blocking(project_id))
         .await
@@ -908,6 +925,7 @@ pub async fn open_new_session(app: AppHandle, path: Option<String>) -> Result<St
 
         // If a path is provided, use it; otherwise use current directory
         if let Some(project_path) = path {
+            let project_path = crate::security::approved_project(&app, &project_path).await?;
             cmd.current_dir(&project_path);
         }
 
@@ -1048,11 +1066,57 @@ pub async fn save_system_prompt(content: String) -> Result<String, String> {
 
 /// Saves the Claude settings file
 #[tauri::command]
-pub async fn save_claude_settings(settings: serde_json::Value) -> Result<String, String> {
+pub async fn save_claude_settings(
+    app: AppHandle,
+    settings: serde_json::Value,
+) -> Result<String, String> {
     log::info!("Saving Claude settings");
 
     let claude_dir = get_claude_dir().map_err(|e| e.to_string())?;
     let settings_path = claude_dir.join("settings.json");
+
+    if !settings.is_object() {
+        return Err("Settings must be a JSON object".to_string());
+    }
+    // RatKnight fork: settings.json controls hooks, permissions, env vars and
+    // helper commands, all of which can run code. Confirm any change outside
+    // a short list of cosmetic keys in a native dialog.
+    let old: serde_json::Value = fs::read_to_string(&settings_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    const COSMETIC: &[&str] = &[
+        "model", "cleanupPeriodDays", "includeCoAuthoredBy", "verbose", "theme",
+        "outputStyle", "spinnerTipsEnabled", "preferredNotifChannel",
+    ];
+    let mut changed: Vec<String> = Vec::new();
+    let empty = serde_json::Map::new();
+    let old_map = old.as_object().unwrap_or(&empty);
+    let new_map = settings.as_object().unwrap_or(&empty);
+    for key in old_map.keys().chain(new_map.keys()) {
+        if COSMETIC.contains(&key.as_str()) || changed.iter().any(|k| k.starts_with(&format!("{key}:"))) {
+            continue;
+        }
+        if old_map.get(key) != new_map.get(key) {
+            let shown = new_map
+                .get(key)
+                .map(|v| serde_json::to_string(v).unwrap_or_default())
+                .unwrap_or_else(|| "(removed)".to_string());
+            changed.push(format!("{key}: {}", crate::security::redact(&shown)));
+        }
+    }
+    if !changed.is_empty() {
+        crate::security::require_confirm(
+            &app,
+            "Change Claude settings?",
+            &format!(
+                "These settings in ~/.claude/settings.json can make Claude run commands or skip permission checks. New values:\n\n{}",
+                changed.join("\n")
+            ),
+            "Save settings",
+        )
+        .await?;
+    }
 
     // Pretty print the JSON with 2-space indentation
     let json_string = serde_json::to_string_pretty(&settings)
@@ -1066,10 +1130,13 @@ pub async fn save_claude_settings(settings: serde_json::Value) -> Result<String,
 
 /// Recursively finds all CLAUDE.md files in a project directory
 #[tauri::command]
-pub async fn find_claude_md_files(project_path: String) -> Result<Vec<ClaudeMdFile>, String> {
+pub async fn find_claude_md_files(
+    app: AppHandle,
+    project_path: String,
+) -> Result<Vec<ClaudeMdFile>, String> {
     log::info!("Finding CLAUDE.md files in project: {}", project_path);
 
-    let path = PathBuf::from(&project_path);
+    let path = crate::security::approved_project(&app, &project_path).await?;
     if !path.exists() {
         return Err(format!("Project path does not exist: {}", project_path));
     }
@@ -1152,10 +1219,11 @@ fn find_claude_md_recursive(
 
 /// Reads a specific CLAUDE.md file by its absolute path
 #[tauri::command]
-pub async fn read_claude_md_file(file_path: String) -> Result<String, String> {
+pub async fn read_claude_md_file(app: AppHandle, file_path: String) -> Result<String, String> {
     log::info!("Reading CLAUDE.md file: {}", file_path);
 
-    let path = PathBuf::from(&file_path);
+    let path = crate::security::allowed_file(&app, &file_path).await?;
+    crate::security::require_claude_md(&path)?;
     if !path.exists() {
         return Err(format!("File does not exist: {}", file_path));
     }
@@ -1165,10 +1233,15 @@ pub async fn read_claude_md_file(file_path: String) -> Result<String, String> {
 
 /// Saves a specific CLAUDE.md file by its absolute path
 #[tauri::command]
-pub async fn save_claude_md_file(file_path: String, content: String) -> Result<String, String> {
+pub async fn save_claude_md_file(
+    app: AppHandle,
+    file_path: String,
+    content: String,
+) -> Result<String, String> {
     log::info!("Saving CLAUDE.md file: {}", file_path);
 
-    let path = PathBuf::from(&file_path);
+    let path = crate::security::allowed_file(&app, &file_path).await?;
+    crate::security::require_claude_md(&path)?;
 
     // Ensure the parent directory exists
     if let Some(parent) = path.parent() {
@@ -1192,6 +1265,8 @@ pub async fn load_session_history(
         session_id,
         project_id
     );
+    crate::security::validate_id("session id", &session_id)?;
+    crate::security::validate_id("project id", &project_id)?;
 
     let claude_dir = get_claude_dir().map_err(|e| e.to_string())?;
     let session_path = claude_dir
@@ -1220,19 +1295,6 @@ pub async fn load_session_history(
     Ok(messages)
 }
 
-/// Standing instruction for chat sessions (RatKnight fork): ask in the chat
-/// before changing anything, unless the user already said yes in this chat.
-/// This is guidance to the model, not an enforced block.
-pub(crate) const ASK_BEFORE_CHANGES_PROMPT: &str = "\
-You are running inside the opcode desktop app, where tool calls are not shown to the user \
-for approval. Before taking any action that changes anything (editing, creating, moving or \
-deleting files; running commands that install, modify, commit, push, deploy, send or delete; \
-changing settings or services), stop and ask the user in the chat, describing exactly what \
-you intend to do, and wait for their reply. Reading files, searching, and running read-only \
-commands do not need permission. If the user has already given permission earlier in this \
-conversation for that action or that kind of action, go ahead without asking again. If you \
-are unsure whether something counts as a change, ask.";
-
 /// Add Claude's permission flag for a run (RatKnight fork).
 ///
 /// Upstream always passed `--dangerously-skip-permissions` with no way to turn it
@@ -1247,14 +1309,6 @@ pub(crate) fn with_permission_mode(mut args: Vec<String>, full_permissions: bool
     args
 }
 
-/// Chat sessions: permission mode plus the ask-before-changes instruction.
-fn chat_args(mut args: Vec<String>, full_permissions: Option<bool>) -> Vec<String> {
-    args.push("--append-system-prompt".to_string());
-    args.push(ASK_BEFORE_CHANGES_PROMPT.to_string());
-    // Default ON for chats, relying on the ask-first instruction above.
-    with_permission_mode(args, full_permissions.unwrap_or(true))
-}
-
 /// Execute a new interactive Claude Code session with streaming output
 #[tauri::command]
 pub async fn execute_claude_code(
@@ -1262,7 +1316,6 @@ pub async fn execute_claude_code(
     project_path: String,
     prompt: String,
     model: String,
-    full_permissions: Option<bool>,
 ) -> Result<(), String> {
     log::info!(
         "Starting new Claude Code session in: {} with model: {}",
@@ -1281,10 +1334,11 @@ pub async fn execute_claude_code(
         "stream-json".to_string(),
         "--verbose".to_string(),
     ];
-    let args = chat_args(args, full_permissions);
+    let run = super::permissions::for_run(None, &project_path);
+    let args = super::permissions::apply_args(args, &run);
 
     let cmd = create_system_command(&claude_path, args, &project_path);
-    spawn_claude_process(app, cmd, prompt, model, project_path).await
+    spawn_claude_process(app, cmd, prompt, model, project_path, run).await
 }
 
 /// Continue an existing Claude Code conversation with streaming output
@@ -1294,7 +1348,6 @@ pub async fn continue_claude_code(
     project_path: String,
     prompt: String,
     model: String,
-    full_permissions: Option<bool>,
 ) -> Result<(), String> {
     log::info!(
         "Continuing Claude Code conversation in: {} with model: {}",
@@ -1314,10 +1367,11 @@ pub async fn continue_claude_code(
         "stream-json".to_string(),
         "--verbose".to_string(),
     ];
-    let args = chat_args(args, full_permissions);
+    let run = super::permissions::for_run(None, &project_path);
+    let args = super::permissions::apply_args(args, &run);
 
     let cmd = create_system_command(&claude_path, args, &project_path);
-    spawn_claude_process(app, cmd, prompt, model, project_path).await
+    spawn_claude_process(app, cmd, prompt, model, project_path, run).await
 }
 
 /// Resume an existing Claude Code session by ID with streaming output
@@ -1328,7 +1382,6 @@ pub async fn resume_claude_code(
     session_id: String,
     prompt: String,
     model: String,
-    full_permissions: Option<bool>,
 ) -> Result<(), String> {
     log::info!(
         "Resuming Claude Code session: {} in: {} with model: {}",
@@ -1350,10 +1403,12 @@ pub async fn resume_claude_code(
         "stream-json".to_string(),
         "--verbose".to_string(),
     ];
-    let args = chat_args(args, full_permissions);
+    crate::security::validate_id("session id", &session_id)?;
+    let run = super::permissions::for_run(Some(&session_id), &project_path);
+    let args = super::permissions::apply_args(args, &run);
 
     let cmd = create_system_command(&claude_path, args, &project_path);
-    spawn_claude_process(app, cmd, prompt, model, project_path).await
+    spawn_claude_process(app, cmd, prompt, model, project_path, run).await
 }
 
 /// Cancel the currently running Claude Code execution
@@ -1536,11 +1591,13 @@ async fn spawn_claude_process(
     prompt: String,
     model: String,
     project_path: String,
+    run: super::permissions::RunPermissions,
 ) -> Result<(), String> {
     use std::sync::Mutex;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     validate_project_dir(&project_path)?;
+    crate::security::approved_project(&app, &project_path).await?;
 
     // Spawn the process
     let mut child = cmd
@@ -1591,6 +1648,7 @@ async fn spawn_claude_process(
 
             // Parse the line to check for init message with session ID
             if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) {
+                super::permissions::observe(&run, &msg);
                 if msg["type"] == "system" && msg["subtype"] == "init" {
                     if let Some(claude_session_id) = msg["session_id"].as_str() {
                         let mut session_id_guard = session_id_holder_clone.lock().unwrap();
@@ -1702,7 +1760,10 @@ async fn spawn_claude_process(
 
 /// Lists files and directories in a given path
 #[tauri::command]
-pub async fn list_directory_contents(directory_path: String) -> Result<Vec<FileEntry>, String> {
+pub async fn list_directory_contents(
+    app: AppHandle,
+    directory_path: String,
+) -> Result<Vec<FileEntry>, String> {
     log::info!("Listing directory contents: '{}'", directory_path);
 
     // Check if path is empty
@@ -1711,7 +1772,7 @@ pub async fn list_directory_contents(directory_path: String) -> Result<Vec<FileE
         return Err("Directory path cannot be empty".to_string());
     }
 
-    let path = PathBuf::from(&directory_path);
+    let path = crate::security::allowed_file(&app, &directory_path).await?;
     log::debug!("Resolved path: {:?}", path);
 
     if !path.exists() {
@@ -1779,7 +1840,11 @@ pub async fn list_directory_contents(directory_path: String) -> Result<Vec<FileE
 
 /// Search for files and directories matching a pattern
 #[tauri::command]
-pub async fn search_files(base_path: String, query: String) -> Result<Vec<FileEntry>, String> {
+pub async fn search_files(
+    app: AppHandle,
+    base_path: String,
+    query: String,
+) -> Result<Vec<FileEntry>, String> {
     log::info!("Searching files in '{}' for: '{}'", base_path, query);
 
     // Check if path is empty
@@ -1794,7 +1859,7 @@ pub async fn search_files(base_path: String, query: String) -> Result<Vec<FileEn
         return Ok(Vec::new());
     }
 
-    let path = PathBuf::from(&base_path);
+    let path = crate::security::allowed_file(&app, &base_path).await?;
     log::debug!("Resolved search base path: {:?}", path);
 
     if !path.exists() {
@@ -2041,6 +2106,7 @@ pub async fn fork_from_checkpoint(
         checkpoint_id,
         new_session_id
     );
+    crate::security::validate_id("session id", &new_session_id)?;
 
     let claude_dir = get_claude_dir().map_err(|e| e.to_string())?;
 
@@ -2420,6 +2486,14 @@ pub async fn get_hooks_config(
     scope: String,
     project_path: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    let project_path = match project_path {
+        Some(p) => Some(
+            crate::security::require_already_approved(std::path::Path::new(&p))?
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        None => None,
+    };
     log::info!(
         "Getting hooks config for scope: {}, project: {:?}",
         scope,
@@ -2466,6 +2540,7 @@ pub async fn get_hooks_config(
 /// Updates hooks configuration in settings at specified scope
 #[tauri::command]
 pub async fn update_hooks_config(
+    app: AppHandle,
     scope: String,
     hooks: serde_json::Value,
     project_path: Option<String>,
@@ -2475,6 +2550,30 @@ pub async fn update_hooks_config(
         scope,
         project_path
     );
+    let project_path = match project_path {
+        Some(p) => Some(
+            crate::security::approved_project(&app, &p)
+                .await?
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        None => None,
+    };
+    // RatKnight fork: hooks are shell commands Claude Code runs automatically,
+    // so confirm them in a native dialog.
+    let shown = serde_json::to_string_pretty(&hooks).unwrap_or_default();
+    crate::security::require_confirm(
+        &app,
+        "Save Claude hooks?",
+        &format!(
+            "These hooks run shell commands automatically during Claude sessions ({} scope{}).\n\n{}",
+            scope,
+            project_path.as_deref().map(|p| format!(", {p}")).unwrap_or_default(),
+            crate::security::redact(&shown)
+        ),
+        "Save hooks",
+    )
+    .await?;
 
     let settings_path = match scope.as_str() {
         "user" => get_claude_dir()

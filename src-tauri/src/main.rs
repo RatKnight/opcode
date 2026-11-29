@@ -5,6 +5,7 @@ mod checkpoint;
 mod claude_binary;
 mod commands;
 mod process;
+mod security;
 
 use checkpoint::state::CheckpointState;
 use commands::agents::{
@@ -39,9 +40,10 @@ use commands::mcp::{
     mcp_serve, mcp_test_connection,
 };
 
+use commands::permissions::{approve_denied_tools, get_chat_permissions, set_chat_full_access};
 use commands::proxy::{apply_proxy_settings, get_proxy_settings, save_proxy_settings};
 use commands::storage::{
-    storage_delete_row, storage_execute_sql, storage_insert_row, storage_list_tables,
+    storage_delete_row, storage_insert_row, storage_list_tables,
     storage_read_table, storage_reset_database, storage_update_row,
 };
 use commands::usage::{
@@ -86,6 +88,10 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(navigation_guard())
         .setup(|app| {
+            if let Err(e) = security::init(&app.handle()) {
+                log::error!("Security init failed: {}", e);
+            }
+            commands::permissions::init(&app.handle());
             // Initialize agents database
             let conn = init_database(&app.handle()).expect("Failed to initialize agents database");
 
@@ -211,6 +217,10 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            // Per-chat permissions
+            get_chat_permissions,
+            set_chat_full_access,
+            approve_denied_tools,
             // Local diagnostics log
             write_diagnostic_events,
             clear_diagnostic_events,
@@ -310,7 +320,6 @@ fn main() {
             storage_update_row,
             storage_delete_row,
             storage_insert_row,
-            storage_execute_sql,
             storage_reset_database,
             // Slash Commands
             commands::slash_commands::slash_commands_list,

@@ -22,6 +22,88 @@ const MAX_EVENT_BYTES: usize = 16 * 1024;
 
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+/// Property names whose values are content, not diagnostics. Only their
+/// length is kept.
+const CONTENT_KEYS: &[&str] = &[
+    "prompt", "content", "message", "error_message", "output", "command", "query", "text",
+    "stack", "stack_trace", "input", "result", "body", "path", "file", "url",
+];
+const MAX_STRING: usize = 200;
+const MAX_PROPERTIES: usize = 40;
+
+fn plain_key(k: &str) -> bool {
+    !k.is_empty() && k.len() <= 64 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn clean_scalar(v: &Value) -> Option<Value> {
+    match v {
+        Value::Bool(_) | Value::Number(_) | Value::Null => Some(v.clone()),
+        Value::String(s) => {
+            let short: String = s.chars().take(MAX_STRING).collect();
+            Some(Value::String(crate::security::redact(&short)))
+        }
+        _ => None,
+    }
+}
+
+/// RatKnight fork: enforce the log schema here rather than trusting the page.
+/// Keeps event name, timestamp, ids and flat properties; content-like fields
+/// become `<key>_len`, nested values are dropped (short string arrays kept).
+fn sanitize_event(event: &Value) -> Option<Value> {
+    let obj = event.as_object()?;
+    let name = obj.get("event")?.as_str()?;
+    if !plain_key(name) {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("event".into(), Value::String(name.to_string()));
+    for k in ["timestamp"] {
+        if let Some(n) = obj.get(k).filter(|v| v.is_number()) {
+            out.insert(k.into(), n.clone());
+        }
+    }
+    for k in ["sessionId", "userId"] {
+        if let Some(Value::String(v)) = obj.get(k) {
+            if v.len() <= 64 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                out.insert(k.into(), Value::String(v.clone()));
+            }
+        }
+    }
+    let mut props = serde_json::Map::new();
+    if let Some(Value::Object(p)) = obj.get("properties") {
+        for (k, v) in p.iter().take(MAX_PROPERTIES) {
+            if !plain_key(k) {
+                continue;
+            }
+            let lower = k.to_ascii_lowercase();
+            if CONTENT_KEYS.iter().any(|c| lower == *c || lower.ends_with(&format!("_{c}"))) {
+                if let Value::String(s) = v {
+                    props.insert(format!("{k}_len"), Value::from(s.chars().count()));
+                }
+                continue;
+            }
+            match v {
+                Value::Array(items) => {
+                    let cleaned: Vec<Value> = items
+                        .iter()
+                        .take(50)
+                        .filter(|i| i.is_string() || i.is_number() || i.is_boolean())
+                        .filter_map(clean_scalar)
+                        .collect();
+                    props.insert(k.clone(), Value::Array(cleaned));
+                }
+                other => {
+                    if let Some(c) = clean_scalar(other) {
+                        props.insert(k.clone(), c);
+                    }
+                }
+            }
+        }
+    }
+    out.insert("properties".into(), Value::Object(props));
+    Some(Value::Object(out))
+}
+
 fn diagnostics_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
@@ -70,9 +152,9 @@ pub async fn write_diagnostic_events(app: AppHandle, events: Vec<Value>) -> Resu
 
     let mut written = 0;
     for event in events.into_iter().take(MAX_EVENTS_PER_CALL) {
-        if !event.is_object() {
+        let Some(event) = sanitize_event(&event) else {
             continue;
-        }
+        };
         let line = serde_json::to_string(&event).map_err(|e| e.to_string())?;
         if line.len() > MAX_EVENT_BYTES {
             continue;
@@ -101,4 +183,35 @@ pub async fn clear_diagnostic_events(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub async fn get_diagnostics_log_path(app: AppHandle) -> Result<String, String> {
     Ok(diagnostics_dir(&app)?.join("events.jsonl").display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn drops_content_and_nesting() {
+        let e = json!({
+            "event": "error_occurred",
+            "timestamp": 1,
+            "sessionId": "abc-1",
+            "properties": {
+                "error_message": "cat ~/.ssh/id_ed25519: secret",
+                "tool_name": "Bash",
+                "nested": {"a": 1},
+                "tools_used": ["Read", "Bash"],
+                "api_key_hint": "sk-ant-api03-xyz_abc-123"
+            }
+        });
+        let out = sanitize_event(&e).unwrap();
+        let p = &out["properties"];
+        assert!(p.get("error_message").is_none());
+        assert_eq!(p["error_message_len"], 29);
+        assert_eq!(p["tool_name"], "Bash");
+        assert!(p.get("nested").is_none());
+        assert_eq!(p["tools_used"], json!(["Read", "Bash"]));
+        assert!(!p["api_key_hint"].as_str().unwrap().contains("sk-ant"));
+        assert!(sanitize_event(&json!({"event": "../x"})).is_none());
+    }
 }

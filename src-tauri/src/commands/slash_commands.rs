@@ -347,6 +347,27 @@ pub async fn slash_command_save(
     if name.is_empty() {
         return Err("Command name cannot be empty".to_string());
     }
+    // RatKnight fork: name and namespace parts become path components, and
+    // description/tools go into YAML frontmatter, so keep them plain.
+    crate::security::validate_id("command name", &name)?;
+    if let Some(ns) = &namespace {
+        for component in ns.split(':') {
+            crate::security::validate_id("namespace", component)?;
+        }
+    }
+    let no_newlines = |label: &str, v: &str| -> Result<(), String> {
+        if v.chars().any(|c| c.is_control()) {
+            Err(format!("{label} can't contain line breaks or control characters"))
+        } else {
+            Ok(())
+        }
+    };
+    if let Some(d) = &description {
+        no_newlines("Description", d)?;
+    }
+    for t in &allowed_tools {
+        no_newlines("Allowed tool", t)?;
+    }
 
     if !["project", "user"].contains(&scope.as_str()) {
         return Err("Invalid scope. Must be 'project' or 'user'".to_string());
@@ -355,7 +376,9 @@ pub async fn slash_command_save(
     // Determine base directory
     let base_dir = if scope == "project" {
         if let Some(proj_path) = project_path {
-            PathBuf::from(proj_path).join(".claude").join("commands")
+            crate::security::require_already_approved(Path::new(&proj_path))?
+                .join(".claude")
+                .join("commands")
         } else {
             return Err("Project path required for project scope".to_string());
         }
@@ -388,13 +411,20 @@ pub async fn slash_command_save(
         full_content.push_str("---\n");
 
         if let Some(desc) = &description {
-            full_content.push_str(&format!("description: {}\n", desc));
+            // Quoted as a JSON string, which is valid YAML.
+            full_content.push_str(&format!(
+                "description: {}\n",
+                serde_json::to_string(desc).unwrap_or_default()
+            ));
         }
 
         if !allowed_tools.is_empty() {
             full_content.push_str("allowed-tools:\n");
             for tool in &allowed_tools {
-                full_content.push_str(&format!("  - {}\n", tool));
+                full_content.push_str(&format!(
+                    "  - {}\n",
+                    serde_json::to_string(tool).unwrap_or_default()
+                ));
             }
         }
 
@@ -441,31 +471,21 @@ pub async fn slash_command_delete(
     fs::remove_file(&command.file_path)
         .map_err(|e| format!("Failed to delete command file: {}", e))?;
 
-    // Clean up empty directories
+    // Clean up empty directories, but never above the commands folder.
     if let Some(parent) = Path::new(&command.file_path).parent() {
-        let _ = remove_empty_dirs(parent);
-    }
-
-    Ok(format!("Deleted command: {}", command.full_command))
-}
-
-/// Remove empty directories recursively
-fn remove_empty_dirs(dir: &Path) -> Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-
-    // Check if directory is empty
-    let is_empty = fs::read_dir(dir)?.next().is_none();
-
-    if is_empty {
-        fs::remove_dir(dir)?;
-
-        // Try to remove parent if it's also empty
-        if let Some(parent) = dir.parent() {
-            let _ = remove_empty_dirs(parent);
+        let mut dir = parent.to_path_buf();
+        while dir.file_name().is_some_and(|n| n != "commands") {
+            if fs::read_dir(&dir).map(|mut d| d.next().is_none()).unwrap_or(false) {
+                let _ = fs::remove_dir(&dir);
+            } else {
+                break;
+            }
+            match dir.parent() {
+                Some(p) => dir = p.to_path_buf(),
+                None => break,
+            }
         }
     }
 
-    Ok(())
+    Ok(format!("Deleted command: {}", command.full_command))
 }

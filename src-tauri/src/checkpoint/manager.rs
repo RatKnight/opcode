@@ -25,6 +25,14 @@ pub struct CheckpointManager {
 }
 
 impl CheckpointManager {
+    pub fn project_path(&self) -> &std::path::Path {
+        &self.project_path
+    }
+
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
     /// Create a new checkpoint manager
     pub async fn new(
         project_id: String,

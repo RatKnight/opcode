@@ -644,7 +644,7 @@ pub fn create_command_with_env(program: &str) -> Command {
             || key == "NO_PROXY"
             || key == "ALL_PROXY"
         {
-            debug!("Inheriting env var: {}={}", key, value);
+            debug!("Inheriting env var: {}={}", key, crate::security::redact(&value));
             cmd.env(&key, &value);
         }
     }
@@ -652,10 +652,10 @@ pub fn create_command_with_env(program: &str) -> Command {
     // Log proxy-related environment variables for debugging
     info!("Command will use proxy settings:");
     if let Ok(http_proxy) = std::env::var("HTTP_PROXY") {
-        info!("  HTTP_PROXY={}", http_proxy);
+        info!("  HTTP_PROXY={}", crate::security::redact(&http_proxy));
     }
     if let Ok(https_proxy) = std::env::var("HTTPS_PROXY") {
-        info!("  HTTPS_PROXY={}", https_proxy);
+        info!("  HTTPS_PROXY={}", crate::security::redact(&https_proxy));
     }
 
     // Add NVM support if the program is in an NVM directory

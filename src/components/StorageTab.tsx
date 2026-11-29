@@ -9,7 +9,6 @@ import {
   RefreshCw,
   ChevronLeft,
   ChevronRight,
-  Terminal,
   AlertTriangle,
   Check,
   X,
@@ -338,15 +337,8 @@ export const StorageTab: React.FC = () => {
               <h3 className="text-sm font-semibold">Database Storage</h3>
             </div>
             <div className="flex items-center gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setShowSqlEditor(true)}
-                className="gap-2 h-8 text-xs"
-              >
-                <Terminal className="h-3 w-3" />
-                SQL Query
-              </Button>
+              {/* RatKnight fork: raw SQL console removed (it could rewrite the
+                  stored Claude binary path and agent hooks). */}
               <Button
                 variant="destructive"
                 size="sm"

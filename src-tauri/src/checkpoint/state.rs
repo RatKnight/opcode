@@ -55,10 +55,22 @@ impl CheckpointState {
         project_id: String,
         project_path: PathBuf,
     ) -> Result<Arc<CheckpointManager>> {
+        // RatKnight fork: ids become path components and the project path is
+        // where restores write, so validate both before touching anything.
+        crate::security::validate_id("session id", &session_id).map_err(anyhow::Error::msg)?;
+        crate::security::validate_id("project id", &project_id).map_err(anyhow::Error::msg)?;
+        let project_path =
+            crate::security::require_already_approved(&project_path).map_err(anyhow::Error::msg)?;
+
         let mut managers = self.managers.write().await;
 
-        // Check if manager already exists
+        // Check if manager already exists. A session's manager is bound to the
+        // project it was created for; a different path is refused rather than
+        // silently reusing (or rebinding) it.
         if let Some(manager) = managers.get(&session_id) {
+            if manager.project_path() != project_path.as_path() || manager.project_id() != project_id {
+                anyhow::bail!("Checkpoint session {} belongs to a different project", session_id);
+            }
             return Ok(Arc::clone(manager));
         }
 
@@ -153,6 +165,7 @@ mod tests {
         let project_id = "test-project".to_string();
         let project_path = temp_dir.path().join("project");
         std::fs::create_dir_all(&project_path).unwrap();
+        crate::security::approve_for_test(&project_path);
 
         let manager1 = state
             .get_or_create_manager(session_id.clone(), project_id.clone(), project_path.clone())

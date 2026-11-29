@@ -4,7 +4,6 @@ use log::{error, info};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 use tauri::AppHandle;
 
@@ -95,9 +94,28 @@ pub struct ImportServerResult {
     pub error: Option<String>,
 }
 
+/// RatKnight fork: a server name is passed as a CLI argument; keep it a plain name.
+fn check_server_name(name: &str) -> Result<(), String> {
+    if name.starts_with('-') {
+        return Err("Server name can't start with '-'".to_string());
+    }
+    crate::security::validate_id("server name", name)
+}
+
+fn check_scope(scope: &str) -> Result<(), String> {
+    match scope {
+        "local" | "project" | "user" => Ok(()),
+        _ => Err(format!("Invalid scope: {scope}")),
+    }
+}
+
 /// Executes a claude mcp command
 fn execute_claude_mcp_command(app_handle: &AppHandle, args: Vec<&str>) -> Result<String> {
-    info!("Executing claude mcp command with args: {:?}", args);
+    // RatKnight fork: args can carry env secrets (-e KEY=value, JSON configs).
+    info!(
+        "Executing claude mcp command: {}",
+        crate::security::redact(&format!("{:?}", args.first()))
+    );
 
     let claude_path = find_claude_binary(app_handle)?;
     let mut cmd = create_command_with_env(&claude_path);
@@ -129,6 +147,30 @@ pub async fn mcp_add(
     scope: String,
 ) -> Result<AddServerResult, String> {
     info!("Adding MCP server: {} with transport: {}", name, transport);
+    check_server_name(&name)?;
+    check_scope(&scope)?;
+    // RatKnight fork: an MCP server is a program Claude starts for you, so
+    // confirm the exact command (or URL) natively. Env values stay hidden.
+    let what = match (&command, &url) {
+        (Some(c), _) => format!("Command: {} {}", c, args.join(" ")),
+        (None, Some(u)) => format!("URL: {}", u),
+        _ => "(no command or URL)".to_string(),
+    };
+    let env_keys: Vec<&String> = env.keys().collect();
+    crate::security::require_confirm(
+        &app,
+        "Add MCP server?",
+        &format!(
+            "Add MCP server \"{}\" ({} transport, {} scope)?\n\n{}\nEnvironment variables: {}\n\nClaude will start this automatically in its sessions.",
+            name,
+            transport,
+            scope,
+            crate::security::redact(&what),
+            if env_keys.is_empty() { "none".to_string() } else { format!("{:?}", env_keys) }
+        ),
+        "Add server",
+    )
+    .await?;
 
     // Prepare owned strings for environment variables
     let env_args: Vec<String> = env
@@ -333,6 +375,7 @@ pub async fn mcp_list(app: AppHandle) -> Result<Vec<MCPServer>, String> {
 /// Gets details for a specific MCP server
 #[tauri::command]
 pub async fn mcp_get(app: AppHandle, name: String) -> Result<MCPServer, String> {
+    check_server_name(&name)?;
     info!("Getting MCP server details for: {}", name);
 
     match execute_claude_mcp_command(&app, vec!["get", &name]) {
@@ -402,6 +445,7 @@ pub async fn mcp_get(app: AppHandle, name: String) -> Result<MCPServer, String> 
 /// Removes an MCP server
 #[tauri::command]
 pub async fn mcp_remove(app: AppHandle, name: String) -> Result<String, String> {
+    check_server_name(&name)?;
     info!("Removing MCP server: {}", name);
 
     match execute_claude_mcp_command(&app, vec!["remove", &name]) {
@@ -428,6 +472,20 @@ pub async fn mcp_add_json(
         "Adding MCP server from JSON: {} with scope: {}",
         name, scope
     );
+    check_server_name(&name)?;
+    check_scope(&scope)?;
+    crate::security::require_confirm(
+        &app,
+        "Add MCP server?",
+        &format!(
+            "Add MCP server \"{}\" ({} scope) with this configuration?\n\n{}\n\nClaude will start this automatically in its sessions.",
+            name,
+            scope,
+            crate::security::redact(&json_config)
+        ),
+        "Add server",
+    )
+    .await?;
 
     // Build command args
     let mut cmd_args = vec!["add-json", &name, &json_config];
@@ -467,6 +525,14 @@ pub async fn mcp_add_from_claude_desktop(
         "Importing MCP servers from Claude Desktop with scope: {}",
         scope
     );
+    check_scope(&scope)?;
+    crate::security::require_confirm(
+        &app,
+        "Import MCP servers from Claude Desktop?",
+        "Every MCP server in your Claude Desktop configuration will be added to Claude Code. Each one is a program Claude starts automatically in its sessions.",
+        "Import servers",
+    )
+    .await?;
 
     // Get Claude Desktop config path based on platform
     let config_path = if cfg!(target_os = "macos") {
@@ -642,6 +708,7 @@ pub async fn mcp_serve(app: AppHandle) -> Result<String, String> {
 /// Tests connection to an MCP server
 #[tauri::command]
 pub async fn mcp_test_connection(app: AppHandle, name: String) -> Result<String, String> {
+    check_server_name(&name)?;
     info!("Testing connection to MCP server: {}", name);
 
     // For now, we'll use the get command to test if the server exists
@@ -683,7 +750,8 @@ pub async fn mcp_get_server_status() -> Result<HashMap<String, ServerStatus>, St
 pub async fn mcp_read_project_config(project_path: String) -> Result<MCPProjectConfig, String> {
     info!("Reading .mcp.json from project: {}", project_path);
 
-    let mcp_json_path = PathBuf::from(&project_path).join(".mcp.json");
+    let project = crate::security::require_already_approved(std::path::Path::new(&project_path))?;
+    let mcp_json_path = project.join(".mcp.json");
 
     if !mcp_json_path.exists() {
         return Ok(MCPProjectConfig {
@@ -709,15 +777,29 @@ pub async fn mcp_read_project_config(project_path: String) -> Result<MCPProjectC
 /// Saves .mcp.json to the current project
 #[tauri::command]
 pub async fn mcp_save_project_config(
+    app: AppHandle,
     project_path: String,
     config: MCPProjectConfig,
 ) -> Result<String, String> {
     info!("Saving .mcp.json to project: {}", project_path);
 
-    let mcp_json_path = PathBuf::from(&project_path).join(".mcp.json");
+    let project = crate::security::approved_project(&app, &project_path).await?;
+    let mcp_json_path = project.join(".mcp.json");
 
     let json_content = serde_json::to_string_pretty(&config)
         .map_err(|e| format!("Failed to serialize config: {}", e))?;
+
+    crate::security::require_confirm(
+        &app,
+        "Save project MCP servers?",
+        &format!(
+            "Write {} with these MCP servers? Claude starts them automatically in this project.\n\n{}",
+            mcp_json_path.display(),
+            crate::security::redact(&json_content)
+        ),
+        "Save",
+    )
+    .await?;
 
     fs::write(&mcp_json_path, json_content)
         .map_err(|e| format!("Failed to write .mcp.json: {}", e))?;

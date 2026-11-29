@@ -687,7 +687,11 @@ pub async fn execute_agent(
     db: State<'_, AgentDb>,
     registry: State<'_, crate::process::ProcessRegistryState>,
 ) -> Result<i64, String> {
-    info!("Executing agent {} with task: {}", agent_id, task);
+    info!("Executing agent {}", agent_id);
+    let project_path = crate::security::approved_project(&app, &project_path)
+        .await?
+        .to_string_lossy()
+        .into_owned();
 
     // Get the agent from database
     let agent = get_agent(db.clone(), agent_id).await?;
@@ -706,10 +710,24 @@ pub async fn execute_agent(
         }
 
         // Check if settings.json already exists
-        if !settings_path.exists() {
+        if !settings_path.exists() && !matches!(hooks_json.trim(), "" | "{}" | "null") {
             // Parse the hooks JSON
             let hooks: serde_json::Value = serde_json::from_str(hooks_json)
                 .map_err(|e| format!("Failed to parse agent hooks: {}", e))?;
+
+            // RatKnight fork: confirm before installing hooks into the project.
+            crate::security::require_confirm(
+                &app,
+                "Install this agent's hooks?",
+                &format!(
+                    "Running \"{}\" will create {} with hooks that run shell commands automatically in this project:\n\n{}",
+                    agent.name,
+                    settings_path.display(),
+                    crate::security::redact(&serde_json::to_string_pretty(&hooks).unwrap_or_default())
+                ),
+                "Install hooks and run",
+            )
+            .await?;
 
             // Create a settings object with just the hooks
             let settings = serde_json::json!({
@@ -765,7 +783,20 @@ pub async fn execute_agent(
         "stream-json".to_string(),
         "--verbose".to_string(),
     ];
-    let args = crate::commands::claude::with_permission_mode(args, full_permissions.unwrap_or(false));
+    let full_permissions = full_permissions.unwrap_or(false);
+    if full_permissions {
+        crate::security::require_confirm(
+            &app,
+            "Run this agent with full access?",
+            &format!(
+                "\"{}\" will run unattended and can run any command and edit or delete any file in {} without being blocked.",
+                agent.name, project_path
+            ),
+            "Run with full access",
+        )
+        .await?;
+    }
+    let args = crate::commands::claude::with_permission_mode(args, full_permissions);
 
     // Always use system binary execution (sidecar removed)
     spawn_agent_system(
@@ -1567,11 +1598,23 @@ pub async fn export_agent_to_file(
     id: i64,
     file_path: String,
 ) -> Result<(), String> {
+    let path = agent_file_path(&file_path)?;
+    // Only overwrite a file that is already an agent export.
+    if path.exists() {
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        if serde_json::from_str::<AgentExport>(&existing).is_err() {
+            return Err(format!(
+                "{} already exists and is not an opcode agent file; choose another name.",
+                path.display()
+            ));
+        }
+    }
+
     // Get the JSON data
     let json_data = export_agent(db, id).await?;
 
     // Write to file
-    std::fs::write(&file_path, json_data).map_err(|e| format!("Failed to write file: {}", e))?;
+    std::fs::write(&path, json_data).map_err(|e| format!("Failed to write file: {}", e))?;
 
     Ok(())
 }
@@ -1594,11 +1637,16 @@ pub async fn get_claude_binary_path(db: State<'_, AgentDb>) -> Result<Option<Str
 
 /// Set the Claude binary path in settings
 #[tauri::command]
-pub async fn set_claude_binary_path(db: State<'_, AgentDb>, path: String) -> Result<(), String> {
-    let conn = db.0.lock().map_err(|e| e.to_string())?;
-
+pub async fn set_claude_binary_path(
+    app: AppHandle,
+    db: State<'_, AgentDb>,
+    path: String,
+) -> Result<(), String> {
     // Validate that the path exists and is executable
-    let path_buf = std::path::PathBuf::from(&path);
+    let path_buf = std::path::PathBuf::from(&path)
+        .canonicalize()
+        .map_err(|_| format!("File does not exist: {}", path))?;
+    let path = path_buf.to_string_lossy().into_owned();
     if !path_buf.exists() {
         return Err(format!("File does not exist: {}", path));
     }
@@ -1613,7 +1661,33 @@ pub async fn set_claude_binary_path(db: State<'_, AgentDb>, path: String) -> Res
         if permissions.mode() & 0o111 == 0 {
             return Err(format!("File is not executable: {}", path));
         }
+        if permissions.mode() & 0o002 != 0 {
+            return Err(format!("Refusing a world-writable program: {}", path));
+        }
     }
+
+    // RatKnight fork: opcode runs this program for every session, so the user
+    // must confirm it natively. Show what it reports as its version.
+    let version = tokio::process::Command::new(&path_buf)
+        .arg("--version")
+        .output()
+        .await
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().chars().take(200).collect::<String>())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "(no version output)".to_string());
+    crate::security::require_confirm(
+        &app,
+        "Use this Claude program?",
+        &format!(
+            "opcode will run this program for every Claude session:\n\n{}\n\nIt reports: {}\n\nOnly continue if this is your real Claude Code install.",
+            path, version
+        ),
+        "Use this program",
+    )
+    .await?;
+
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
 
     // Insert or update the setting
     conn.execute(
@@ -1700,7 +1774,11 @@ fn create_command_with_env(program: &str) -> Command {
 
 /// Import an agent from JSON data
 #[tauri::command]
-pub async fn import_agent(db: State<'_, AgentDb>, json_data: String) -> Result<Agent, String> {
+pub async fn import_agent(
+    app: AppHandle,
+    db: State<'_, AgentDb>,
+    json_data: String,
+) -> Result<Agent, String> {
     // Parse the JSON data
     let export_data: AgentExport =
         serde_json::from_str(&json_data).map_err(|e| format!("Invalid JSON format: {}", e))?;
@@ -1713,7 +1791,30 @@ pub async fn import_agent(db: State<'_, AgentDb>, json_data: String) -> Result<A
         ));
     }
 
-    let agent_data = export_data.agent;
+    let mut agent_data = export_data.agent;
+
+    // RatKnight fork: imported hooks are shell commands that run on the
+    // agent's first run. Keep them only if the user approves them natively.
+    if let Some(hooks) = agent_data.hooks.as_deref() {
+        let meaningful = !matches!(hooks.trim(), "" | "{}" | "null");
+        if meaningful {
+            let keep = crate::security::confirm(
+                &app,
+                "Keep this agent's hooks?",
+                &format!(
+                    "The agent \"{}\" includes hooks, which run shell commands automatically when it runs:\n\n{}\n\nCancel imports the agent without them.",
+                    agent_data.name,
+                    crate::security::redact(hooks)
+                ),
+                "Keep hooks",
+            )
+            .await;
+            if !keep {
+                agent_data.hooks = None;
+            }
+        }
+    }
+
     let conn = db.0.lock().map_err(|e| e.to_string())?;
 
     // Check if an agent with the same name already exists
@@ -1778,12 +1879,18 @@ pub async fn import_agent(db: State<'_, AgentDb>, json_data: String) -> Result<A
 /// Import agent from file
 #[tauri::command]
 pub async fn import_agent_from_file(
+    app: AppHandle,
     db: State<'_, AgentDb>,
     file_path: String,
 ) -> Result<Agent, String> {
+    let path = agent_file_path(&file_path)?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("Failed to read file: {}", e))?;
+    if meta.len() > 1024 * 1024 {
+        return Err("Agent file is too large (over 1 MB)".to_string());
+    }
     // Read the file
     let mut json_data =
-        std::fs::read_to_string(&file_path).map_err(|e| format!("Failed to read file: {}", e))?;
+        std::fs::read_to_string(&path).map_err(|e| format!("Failed to read file: {}", e))?;
 
     // Normalize potential BOM and whitespace issues
     if json_data.starts_with('\u{feff}') {
@@ -1793,7 +1900,25 @@ pub async fn import_agent_from_file(
     json_data = json_data.trim().to_string();
 
     // Import the agent
-    import_agent(db, json_data).await
+    import_agent(app, db, json_data).await
+}
+
+/// RatKnight fork: agent import/export files must be `.json` files outside
+/// ~/.claude and credential/config folders.
+fn agent_file_path(file_path: &str) -> Result<std::path::PathBuf, String> {
+    let path = crate::security::canonicalize_lenient(std::path::Path::new(file_path))?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !name.to_ascii_lowercase().ends_with(".json") {
+        return Err("Agent files must end in .json".to_string());
+    }
+    let home = crate::security::home_dir()?;
+    let home = home.canonicalize().unwrap_or(home);
+    for d in [".claude", ".ssh", ".gnupg", ".config", ".local", ".aws", ".kube", ".docker", ".mozilla", ".var"] {
+        if path.starts_with(home.join(d)) {
+            return Err(format!("Agent files can't be read or written in ~/{d}"));
+        }
+    }
+    Ok(path)
 }
 
 // GitHub Agent Import functionality
@@ -1871,6 +1996,17 @@ pub async fn fetch_github_agents() -> Result<Vec<GitHubAgentFile>, String> {
 pub async fn fetch_github_agent_content(download_url: String) -> Result<AgentExport, String> {
     info!("Fetching agent content from: {}", download_url);
 
+    // RatKnight fork: only fetch from the official agent folder, so the
+    // webview can't make the backend request arbitrary (e.g. internal) URLs.
+    const ALLOWED_PREFIX: &str = "https://raw.githubusercontent.com/getAsterisk/opcode/";
+    if !download_url.starts_with(ALLOWED_PREFIX)
+        || download_url.contains("..")
+        || download_url.contains('@')
+        || !download_url.ends_with(".json")
+    {
+        return Err(format!("Agents can only be downloaded from {}", ALLOWED_PREFIX));
+    }
+
     let client = reqwest::Client::new();
     let response = client
         .get(&download_url)
@@ -1887,10 +2023,14 @@ pub async fn fetch_github_agent_content(download_url: String) -> Result<AgentExp
         ));
     }
 
-    let json_text = response
-        .text()
+    let bytes = response
+        .bytes()
         .await
         .map_err(|e| format!("Failed to read response: {}", e))?;
+    if bytes.len() > 1024 * 1024 {
+        return Err("Agent file is too large (over 1 MB)".to_string());
+    }
+    let json_text = String::from_utf8(bytes.to_vec()).map_err(|_| "Agent file is not UTF-8".to_string())?;
 
     // Parse and validate the agent data
     let export_data: AgentExport = serde_json::from_str(&json_text)
@@ -1910,6 +2050,7 @@ pub async fn fetch_github_agent_content(download_url: String) -> Result<AgentExp
 /// Import an agent directly from GitHub
 #[tauri::command]
 pub async fn import_agent_from_github(
+    app: AppHandle,
     db: State<'_, AgentDb>,
     download_url: String,
 ) -> Result<Agent, String> {
@@ -1923,7 +2064,7 @@ pub async fn import_agent_from_github(
         .map_err(|e| format!("Failed to serialize agent data: {}", e))?;
 
     // Import using existing function
-    import_agent(db, json_data).await
+    import_agent(app, db, json_data).await
 }
 
 /// Load agent session history from JSONL file
@@ -1933,6 +2074,7 @@ pub async fn load_agent_session_history(
     session_id: String,
 ) -> Result<Vec<serde_json::Value>, String> {
     log::info!("Loading agent session history for session: {}", session_id);
+    crate::security::validate_id("session id", &session_id)?;
 
     let claude_dir = dirs::home_dir()
         .ok_or("Failed to get home directory")?
