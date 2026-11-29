@@ -68,6 +68,12 @@ pub fn dialog_text(text: &str) -> String {
     out
 }
 
+/// Can this message be shown in full in a confirmation dialog?
+pub fn fits_dialog(message: &str) -> bool {
+    let text = dialog_text(message);
+    text.chars().count() <= DIALOG_TEXT_LIMIT && text.lines().count() <= DIALOG_LINE_LIMIT
+}
+
 /// The GTK dialog backend (rfd) passes the message to GTK as a printf format
 /// string, so a `%` in a command or path would change what the user sees, or
 /// crash. Double it there; GTK prints `%%` as `%`.
@@ -93,7 +99,7 @@ pub async fn confirm<R: Runtime>(
     ok_label: &str,
 ) -> bool {
     let text = dialog_text(message);
-    if text.chars().count() > DIALOG_TEXT_LIMIT || text.lines().count() > DIALOG_LINE_LIMIT {
+    if !fits_dialog(message) {
         let app = app.clone();
         let _ = tokio::task::spawn_blocking(move || {
             app.dialog()

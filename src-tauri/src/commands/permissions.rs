@@ -161,7 +161,10 @@ pub fn apply_args(mut args: Vec<String>, run: &RunPermissions) -> Vec<String> {
         args.push("--dangerously-skip-permissions".to_string());
     } else {
         args.push("--permission-mode".to_string());
-        args.push("acceptEdits".to_string());
+        // Deny rules can't stop a parent folder being renamed, so where a
+        // project contains opcode's own files, edits aren't automatic.
+        let mode = if holds_protected(&run.project_path) { "default" } else { "acceptEdits" };
+        args.push(mode.to_string());
         let mut rules = Vec::new();
         let mut hashes = Vec::new();
         // Pasted images live in one private folder; let Claude read (only
@@ -202,6 +205,29 @@ pub fn push_settings(args: &mut Vec<String>, hashes: &[String]) {
     }
 }
 
+/// Does the project folder contain (or sit inside) opcode's own files?
+fn holds_protected(project: &str) -> bool {
+    let canonical = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let project = canonical(std::path::Path::new(project));
+    let Some(home) = dirs::home_dir().map(|h| canonical(&h)) else {
+        return true;
+    };
+    let mut guarded: Vec<PathBuf> = [
+        ".local/bin",
+        ".local/share/opcode-rat",
+        ".local/share/applications",
+        ".config/systemd/user",
+        ".cache/opcode-rat",
+    ]
+    .iter()
+    .map(|p| home.join(p))
+    .collect();
+    if let Some(dir) = FILE.get().and_then(|f| f.parent()) {
+        guarded.push(canonical(dir));
+    }
+    guarded.iter().any(|g| g.starts_with(&project) || project.starts_with(g))
+}
+
 /// Deny rules that keep Claude from editing opcode's own approval store,
 /// programs and updater, even where file edits are otherwise automatic
 /// (a project that is the home folder).
@@ -216,6 +242,7 @@ fn protected_rules() -> Vec<String> {
         ".local/share/opcode-rat/**",
         ".local/share/applications/opcode-rat.desktop",
         ".config/systemd/user/opcode-*",
+        ".cache/opcode-rat/**",
     ]
     .iter()
     .map(|p| format!("{home}/{p}"))
@@ -593,6 +620,9 @@ pub async fn approve_denied_tools(
     } else {
         "\nThe first list will be allowed for the next message only."
     });
+    if !crate::security::fits_dialog(&text) {
+        return Err("Too long to show in one approval dialog. Ask Claude to put the commands in a script file or run them in smaller steps, or turn on full access.".to_string());
+    }
     crate::security::require_confirm(
         &app,
         if for_chat { "Allow for the rest of this chat?" } else { "Allow once?" },
@@ -688,6 +718,15 @@ mod tests {
         let at = a.iter().position(|x| x == "--settings").unwrap();
         assert!(a[at + 1].contains("PermissionRequest") && a[at + 1].contains("opcode-rat"));
         assert!(!a.iter().any(|x| x.starts_with("Bash") || x.starts_with(EXACT_BASH)));
+    }
+
+    #[test]
+    fn home_projects_do_not_auto_accept_edits() {
+        let home = dirs::home_dir().unwrap();
+        for p in [home.clone(), home.join(".local"), home.join(".local/bin")] {
+            assert!(holds_protected(p.to_str().unwrap()), "{p:?}");
+        }
+        assert!(!holds_protected(home.join("src/opcode").to_str().unwrap()));
     }
 
     #[test]

@@ -194,6 +194,7 @@ const FloatingPromptInputInner = (
   ref: React.Ref<FloatingPromptInputRef>,
 ) => {
   const [prompt, setPrompt] = useState("");
+  const pendingPastes = useRef(0);
   const [selectedModel, setSelectedModel] = useState<ModelId>(defaultModel);
   const [selectedThinkingMode, setSelectedThinkingMode] = useState<ThinkingMode>("auto");
   const [isExpanded, setIsExpanded] = useState(false);
@@ -669,6 +670,10 @@ const FloatingPromptInputInner = (
   };
 
   const handleSend = () => {
+    // A pasted image is still being saved: sending now would leave it out.
+    if (pendingPastes.current > 0) {
+      return;
+    }
     if (isIMEInteraction()) {
       return;
     }
@@ -751,10 +756,12 @@ const FloatingPromptInputInner = (
             try {
               savedPath = await api.savePastedImage(base64Data);
             } catch (err) {
+              pendingPastes.current -= 1;
               console.error('Failed to save pasted image:', err);
               window.alert(`The image couldn't be pasted: ${err}`);
               return;
             }
+            pendingPastes.current -= 1;
             pastedPreviews.set(savedPath, base64Data);
 
             setPrompt(currentPrompt => {
@@ -772,6 +779,10 @@ const FloatingPromptInputInner = (
             });
           };
           
+          reader.onerror = () => {
+            pendingPastes.current -= 1;
+          };
+          pendingPastes.current += 1;
           reader.readAsDataURL(blob);
         } catch (error) {
           console.error('Failed to paste image:', error);

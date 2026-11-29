@@ -8,7 +8,7 @@
 //! prompt. Chats get a read-only rule for that one folder (see
 //! `permissions::apply_args`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use base64::Engine;
@@ -19,14 +19,36 @@ const KEEP_FOR: Duration = Duration::from_secs(14 * 24 * 3600);
 
 /// Folder pasted images are saved in (created on first use).
 pub fn paste_dir() -> Option<PathBuf> {
-    let dir = dirs::cache_dir()?.join("opcode-rat").join("pasted");
+    let cache = dirs::cache_dir()?;
+    std::fs::create_dir_all(&cache).ok()?;
+    private_dir(&cache.canonicalize().ok()?)
+}
+
+/// `<cache>/opcode-rat/pasted`, refused if a symlink leads anywhere else:
+/// chats get a read rule for it and old files in it are deleted.
+fn private_dir(cache: &Path) -> Option<PathBuf> {
+    let dir = cache.join("opcode-rat").join("pasted");
     std::fs::create_dir_all(&dir).ok()?;
+    if dir.canonicalize().ok()? != dir {
+        log::warn!("Not using {}: it is a link to somewhere else", dir.display());
+        return None;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
-    dir.canonicalize().ok()
+    Some(dir)
+}
+
+/// A name this module creates: `<64 hex>.<ext>` or a leftover temp file.
+fn our_file(name: &str) -> bool {
+    name.starts_with(".tmp-")
+        || name.split_once('.').is_some_and(|(hash, ext)| {
+            hash.len() == 64
+                && hash.chars().all(|c| c.is_ascii_hexdigit())
+                && matches!(ext, "png" | "jpg" | "gif" | "webp")
+        })
 }
 
 /// File extension for supported image bytes, judged by content, not by
@@ -45,7 +67,7 @@ fn image_ext(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn remove_old(dir: &PathBuf) {
+fn remove_old(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let now = SystemTime::now();
     for e in entries.flatten() {
@@ -55,7 +77,8 @@ fn remove_old(dir: &PathBuf) {
             .ok()
             .and_then(|t| now.duration_since(t).ok())
             .is_some_and(|age| age > KEEP_FOR);
-        if old && e.file_type().is_ok_and(|t| t.is_file()) {
+        let ours = e.file_name().to_str().is_some_and(our_file);
+        if old && ours && e.file_type().is_ok_and(|t| t.is_file()) {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -105,5 +128,17 @@ mod tests {
         assert_eq!(image_ext(b"RIFF\0\0\0\0WEBPVP8 "), Some("webp"));
         assert_eq!(image_ext(b"#!/bin/sh\n"), None);
         assert_eq!(image_ext(b"<svg"), None);
+    }
+
+    #[test]
+    fn only_deletes_its_own_names_and_refuses_links() {
+        assert!(our_file(&format!("{}.png", "a".repeat(64))) && our_file(".tmp-x"));
+        assert!(!our_file(".bashrc") && !our_file("photo.png"));
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        assert!(private_dir(&root).is_some());
+        std::fs::remove_dir(root.join("opcode-rat/pasted")).unwrap();
+        std::os::unix::fs::symlink("/tmp", root.join("opcode-rat/pasted")).unwrap();
+        assert!(private_dir(&root).is_none());
     }
 }
