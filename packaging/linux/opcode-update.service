@@ -1,0 +1,9 @@
+[Unit]
+Description=Build and install opcode from RatKnight/opcode (rat branch)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/opcode-update.sh
+Nice=10
+IOSchedulingClass=idle

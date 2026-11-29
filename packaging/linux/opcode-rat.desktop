@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=opcode
+Comment=GUI for Claude Code (RatKnight fork)
+Exec=@BIN@
+Icon=opcode-rat
+Terminal=false
+Categories=Development;
+StartupWMClass=opcode
