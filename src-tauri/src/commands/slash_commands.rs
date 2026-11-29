@@ -257,7 +257,11 @@ pub async fn slash_commands_list(
 
     // Load project commands if project path is provided
     if let Some(proj_path) = project_path {
-        let project_commands_dir = PathBuf::from(&proj_path).join(".claude").join("commands");
+        // RatKnight fork: only approved project folders (M6).
+        let project_commands_dir = crate::security::require_already_approved(Path::new(&proj_path))
+            .await?
+            .join(".claude")
+            .join("commands");
         if project_commands_dir.exists() {
             debug!("Scanning project commands at: {:?}", project_commands_dir);
 
@@ -333,6 +337,7 @@ pub async fn slash_command_get(command_id: String) -> Result<SlashCommand, Strin
 /// Create or update a slash command
 #[tauri::command]
 pub async fn slash_command_save(
+    app: tauri::AppHandle,
     scope: String,
     name: String,
     namespace: Option<String>,
@@ -376,7 +381,7 @@ pub async fn slash_command_save(
     // Determine base directory
     let base_dir = if scope == "project" {
         if let Some(proj_path) = project_path {
-            crate::security::require_already_approved(Path::new(&proj_path))?
+            crate::security::require_already_approved(Path::new(&proj_path)).await?
                 .join(".claude")
                 .join("commands")
         } else {
@@ -406,8 +411,32 @@ pub async fn slash_command_save(
     // Build content with frontmatter
     let mut full_content = String::new();
 
-    // Add frontmatter if we have metadata
-    if description.is_some() || !allowed_tools.is_empty() {
+    // RatKnight fork: a command's allowed-tools are granted without asking
+    // when it runs, and !`...` lines run shell commands. Confirm both natively.
+    let shell_lines: Vec<&str> = content.lines().filter(|l| l.contains("!`")).collect();
+    if !allowed_tools.is_empty() || !shell_lines.is_empty() {
+        let mut text = String::new();
+        if !allowed_tools.is_empty() {
+            text.push_str("Tools it can use without asking:\n");
+            for t in &allowed_tools {
+                text.push_str(&format!("• {t}\n"));
+            }
+            text.push('\n');
+        }
+        if !shell_lines.is_empty() {
+            text.push_str("Shell commands it runs:\n");
+            for l in &shell_lines {
+                text.push_str(&format!("• {}\n", l.trim()));
+            }
+            text.push('\n');
+        }
+        text.push_str(&format!("Command: /{name} ({scope} scope)"));
+        crate::security::require_confirm(&app, "Save this slash command?", &text, "Save command").await?;
+    }
+
+    // Always write our own frontmatter block, so the body can't start one of
+    // its own (e.g. to add allowed-tools without the dialog above).
+    {
         full_content.push_str("---\n");
 
         if let Some(desc) = &description {

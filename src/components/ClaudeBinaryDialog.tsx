@@ -114,7 +114,7 @@ export function ClaudeBinaryDialog({ open, onOpenChange, onSuccess, onError }: C
         <DialogFooter className="gap-3">
           <Button
             variant="outline"
-            onClick={() => window.open("https://docs.claude.ai/claude/how-to-install", "_blank")}
+            onClick={() => api.openExternal("https://docs.claude.ai/claude/how-to-install")}
             className="mr-auto"
           >
             <ExternalLink className="w-4 h-4 mr-2" />

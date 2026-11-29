@@ -43,7 +43,9 @@ pub struct ChatPermissions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Denial {
     pub tool_name: String,
-    pub rule: String,
+    /// `--allowedTools` rule that allows exactly this call, or None when no
+    /// rule can be that narrow (then only full access can allow it).
+    pub rule: Option<String>,
     pub summary: String,
 }
 
@@ -147,44 +149,87 @@ pub fn apply_args(mut args: Vec<String>, run: &RunPermissions) -> Vec<String> {
         args.push("--permission-mode".to_string());
         args.push("acceptEdits".to_string());
         if !run.allowed.is_empty() {
-            // Variadic flag: keep it last so nothing after it is swallowed.
             args.push("--allowedTools".to_string());
             args.extend(run.allowed.iter().cloned());
+        }
+    }
+    prompt_last(args)
+}
+
+/// Move the `-p` prompt to the end, after `--`, so a prompt (or task) that
+/// starts with `-` can never be read as an option, and variadic flags like
+/// `--allowedTools` stop before it.
+pub fn prompt_last(mut args: Vec<String>) -> Vec<String> {
+    if let Some(i) = args.iter().position(|a| a == "-p") {
+        if i + 1 < args.len() {
+            let prompt = args.remove(i + 1);
+            args.push("--".to_string());
+            args.push(prompt);
         }
     }
     args
 }
 
-fn rule_for(tool_name: &str, input: &serde_json::Value) -> (String, String) {
+/// Characters that carry meaning in permission rules (wildcards, rule
+/// syntax, list separators). A call containing them can't get a rule that
+/// matches only what the user saw.
+fn rule_safe(text: &str) -> bool {
+    !text.is_empty()
+        && !text.chars().any(|c| matches!(c, '*' | '(' | ')' | ',' | '\n' | '\r' | '"' | '`'))
+        && !text.contains(":*")
+}
+
+fn rule_for(tool_name: &str, input: &serde_json::Value) -> (Option<String>, String) {
     let s = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     match tool_name {
         "Bash" => {
             let cmd = s("command");
-            let one_line: String = cmd.replace(['\n', '\r'], " ");
-            (format!("Bash({one_line})"), format!("Run: {cmd}"))
+            let shown = format!("Run: {cmd}");
+            let trimmed = cmd.trim();
+            if rule_safe(trimmed) {
+                (Some(format!("Bash({trimmed})")), shown)
+            } else {
+                (None, shown)
+            }
         }
         "WebFetch" => {
             let url = s("url");
             let host = url
-                .split("://")
-                .nth(1)
+                .strip_prefix("https://")
+                .or_else(|| url.strip_prefix("http://"))
                 .and_then(|r| r.split(['/', '?', '#']).next())
                 .unwrap_or("")
                 .to_string();
-            if host.is_empty() {
-                ("WebFetch".to_string(), "Fetch web pages".to_string())
+            let ok = !host.is_empty()
+                && !host.contains('@')
+                && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
+            if ok {
+                (Some(format!("WebFetch(domain:{host})")), format!("Fetch from {host}: {url}"))
             } else {
-                (format!("WebFetch(domain:{host})"), format!("Fetch from {host}: {url}"))
+                (None, format!("Fetch: {url}"))
             }
         }
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
-            let path = s("file_path");
-            (
-                tool_name.to_string(),
-                format!("{tool_name} {path} (approves {tool_name} for any file)"),
-            )
+            let path = if tool_name == "NotebookEdit" { s("notebook_path") } else { s("file_path") };
+            let shown = format!("{tool_name}: {path}");
+            let p = std::path::Path::new(&path);
+            let ok = p.is_absolute()
+                && rule_safe(&path)
+                && !path.contains(['[', ']', '{', '}', '?'])
+                && !crate::security::is_protected_path(p);
+            if ok {
+                // `//` = absolute path in Claude Code permission rules. Edit
+                // rules cover all file-editing tools for that one file.
+                (Some(format!("Edit(/{path})")), shown)
+            } else {
+                (None, shown)
+            }
         }
-        other => (other.to_string(), format!("Use the {other} tool")),
+        // Other tools have no narrower rule form; approve the tool by name.
+        other if !other.is_empty() && other.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
+            (Some(other.to_string()), format!("Use the {other} tool (any input)"))
+        }
+        other => (None, format!("Use {other}")),
     }
 }
 
@@ -203,7 +248,9 @@ pub fn observe(run: &RunPermissions, msg: &serde_json::Value) {
         return;
     }
     with_state(|s| {
-        if is_init {
+        if is_init && run.session_key.is_none() && !run.full && s.chats.contains_key(sid) {
+            // `continue` reuses an existing chat: keep its saved permissions.
+        } else if is_init {
             // Carry this chat's mode and approvals over to the id Claude uses.
             let mut chat = run
                 .session_key
@@ -330,27 +377,38 @@ pub async fn approve_denied_tools(
     if denials.is_empty() {
         return Err("Nothing is waiting for approval in this chat.".to_string());
     }
-    let list = denials
-        .iter()
-        .map(|d| format!("• {}", d.summary))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let (approvable, unapprovable): (Vec<&Denial>, Vec<&Denial>) =
+        denials.iter().partition(|d| d.rule.is_some());
+    if approvable.is_empty() {
+        return Err(
+            "These requests can't be allowed by an exact rule (they use wildcards, brackets, several lines or protected files). Turn on full access for this chat if you want Claude to do them, or run them yourself."
+                .to_string(),
+        );
+    }
+    let mut text = String::from("Claude was blocked from:\n\n");
+    for d in &approvable {
+        text.push_str(&format!("• {}\n", d.summary));
+    }
+    if !unapprovable.is_empty() {
+        text.push_str("\nThese stay blocked (no exact rule is possible; use full access for them):\n");
+        for d in &unapprovable {
+            text.push_str(&format!("• {}\n", d.summary));
+        }
+    }
+    text.push_str(if for_chat {
+        "\nThe first list will be allowed for every later message in this chat."
+    } else {
+        "\nThe first list will be allowed for the next message only."
+    });
     crate::security::require_confirm(
         &app,
         if for_chat { "Allow for the rest of this chat?" } else { "Allow once?" },
-        &format!(
-            "Claude was blocked from:\n\n{}\n\n{}",
-            list,
-            if for_chat {
-                "These will be allowed for every later message in this chat."
-            } else {
-                "These will be allowed for the next message only."
-            }
-        ),
+        &text,
         if for_chat { "Allow for this chat" } else { "Allow once" },
     )
     .await?;
-    let rules: Vec<String> = denials.iter().map(|d| d.rule.clone()).collect();
+    let rules: Vec<String> = approvable.iter().filter_map(|d| d.rule.clone()).collect();
+    let approved_summaries: Vec<String> = approvable.iter().map(|d| d.summary.clone()).collect();
     with_state(|s| {
         if for_chat {
             let chat = s.chats.entry(session_id.clone()).or_default();
@@ -366,7 +424,7 @@ pub async fn approve_denied_tools(
         }
         s.denials.remove(&session_id);
     });
-    Ok(denials.into_iter().map(|d| d.summary).collect())
+    Ok(approved_summaries)
 }
 
 #[cfg(test)]
@@ -376,12 +434,18 @@ mod tests {
 
     #[test]
     fn rules() {
-        assert_eq!(rule_for("Bash", &json!({"command": "git status"})).0, "Bash(git status)");
-        assert_eq!(
-            rule_for("WebFetch", &json!({"url": "https://docs.rs/x?y"})).0,
-            "WebFetch(domain:docs.rs)"
-        );
-        assert_eq!(rule_for("mcp__x__y", &json!({})).0, "mcp__x__y");
+        let r = |t: &str, v: serde_json::Value| rule_for(t, &v).0;
+        assert_eq!(r("Bash", json!({"command": "git status"})).as_deref(), Some("Bash(git status)"));
+        for bad in ["rm -rf *", "npm:*", "x) Bash(*", "a\nb", "echo `id`", "a, b"] {
+            assert_eq!(r("Bash", json!({"command": bad})), None, "{bad}");
+        }
+        assert_eq!(r("WebFetch", json!({"url": "https://docs.rs/x?y"})).as_deref(), Some("WebFetch(domain:docs.rs)"));
+        assert_eq!(r("WebFetch", json!({"url": "docs.rs"})), None);
+        assert_eq!(r("Edit", json!({"file_path": "/srv/p/a.rs"})).as_deref(), Some("Edit(//srv/p/a.rs)"));
+        assert_eq!(r("Edit", json!({"file_path": "rel.rs"})), None);
+        assert_eq!(r("mcp__x__y", json!({})).as_deref(), Some("mcp__x__y"));
+        assert_eq!(prompt_last(vec!["-p".into(), "-x".into(), "--model".into(), "m".into()]),
+            vec!["-p", "--model", "m", "--", "-x"]);
     }
 
     #[test]
@@ -392,9 +456,9 @@ mod tests {
             full: false,
             allowed: vec!["Bash(ls)".into()],
         };
-        let a = apply_args(vec![], &run);
+        let a = apply_args(vec!["-p".into(), "hi".into()], &run);
         assert!(a.contains(&"acceptEdits".to_string()));
-        assert_eq!(a.last().unwrap(), "Bash(ls)");
+        assert_eq!(&a[a.len() - 3..], &["Bash(ls)", "--", "hi"]);
         assert!(!a.iter().any(|x| x == "--dangerously-skip-permissions"));
         run.full = true;
         let a = apply_args(vec![], &run);

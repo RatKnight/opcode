@@ -393,6 +393,7 @@ pub async fn create_agent(
     enable_network: Option<bool>,
     hooks: Option<String>,
 ) -> Result<Agent, String> {
+    let name = crate::security::short_name(&name);
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let model = model.unwrap_or_else(|| "sonnet".to_string());
     let enable_file_read = enable_file_read.unwrap_or(true);
@@ -449,6 +450,7 @@ pub async fn update_agent(
     enable_network: Option<bool>,
     hooks: Option<String>,
 ) -> Result<Agent, String> {
+    let name = crate::security::short_name(&name);
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let model = model.unwrap_or_else(|| "sonnet".to_string());
 
@@ -721,9 +723,9 @@ pub async fn execute_agent(
                 "Install this agent's hooks?",
                 &format!(
                     "Running \"{}\" will create {} with hooks that run shell commands automatically in this project:\n\n{}",
-                    agent.name,
+                    crate::security::short_name(&agent.name),
                     settings_path.display(),
-                    crate::security::redact(&serde_json::to_string_pretty(&hooks).unwrap_or_default())
+                    serde_json::to_string_pretty(&hooks).unwrap_or_default()
                 ),
                 "Install hooks and run",
             )
@@ -790,7 +792,7 @@ pub async fn execute_agent(
             "Run this agent with full access?",
             &format!(
                 "\"{}\" will run unattended and can run any command and edit or delete any file in {} without being blocked.",
-                agent.name, project_path
+                crate::security::short_name(&agent.name), project_path
             ),
             "Run with full access",
         )
@@ -1417,6 +1419,8 @@ pub async fn get_session_output(
         run.session_id
     );
 
+    crate::security::validate_id("session id", &run.session_id)?;
+
     if let Ok(entries) = std::fs::read_dir(&projects_dir) {
         for entry in entries.filter_map(Result::ok) {
             let path = entry.path();
@@ -1667,21 +1671,13 @@ pub async fn set_claude_binary_path(
     }
 
     // RatKnight fork: opcode runs this program for every session, so the user
-    // must confirm it natively. Show what it reports as its version.
-    let version = tokio::process::Command::new(&path_buf)
-        .arg("--version")
-        .output()
-        .await
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().chars().take(200).collect::<String>())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "(no version output)".to_string());
+    // must confirm it natively. It is not run before that.
     crate::security::require_confirm(
         &app,
         "Use this Claude program?",
         &format!(
-            "opcode will run this program for every Claude session:\n\n{}\n\nIt reports: {}\n\nOnly continue if this is your real Claude Code install.",
-            path, version
+            "opcode will run this program for every Claude session:\n\n{}\n\nOnly continue if this is your real Claude Code install.",
+            path
         ),
         "Use this program",
     )
@@ -1792,6 +1788,7 @@ pub async fn import_agent(
     }
 
     let mut agent_data = export_data.agent;
+    agent_data.name = crate::security::short_name(&agent_data.name);
 
     // RatKnight fork: imported hooks are shell commands that run on the
     // agent's first run. Keep them only if the user approves them natively.
@@ -1803,8 +1800,8 @@ pub async fn import_agent(
                 "Keep this agent's hooks?",
                 &format!(
                     "The agent \"{}\" includes hooks, which run shell commands automatically when it runs:\n\n{}\n\nCancel imports the agent without them.",
-                    agent_data.name,
-                    crate::security::redact(hooks)
+                    crate::security::short_name(&agent_data.name),
+                    hooks
                 ),
                 "Keep hooks",
             )

@@ -60,7 +60,7 @@ impl CheckpointState {
         crate::security::validate_id("session id", &session_id).map_err(anyhow::Error::msg)?;
         crate::security::validate_id("project id", &project_id).map_err(anyhow::Error::msg)?;
         let project_path =
-            crate::security::require_already_approved(&project_path).map_err(anyhow::Error::msg)?;
+            crate::security::require_already_approved(&project_path).await.map_err(anyhow::Error::msg)?;
 
         let mut managers = self.managers.write().await;
 
@@ -81,6 +81,32 @@ impl CheckpointState {
                 .ok_or_else(|| anyhow::anyhow!("Claude directory not set"))?
                 .clone()
         };
+
+        // RatKnight fork: a session's checkpoints belong to one project
+        // folder for good. Record it on first use and refuse any other.
+        let binding = claude_dir
+            .join("projects")
+            .join(&project_id)
+            .join(".timelines")
+            .join(&session_id)
+            .join("project_path");
+        match std::fs::read_to_string(&binding) {
+            Ok(bound) if std::path::Path::new(bound.trim()) != project_path.as_path() => {
+                anyhow::bail!(
+                    "Checkpoint session {} belongs to {}, not {}",
+                    session_id,
+                    bound.trim(),
+                    project_path.display()
+                );
+            }
+            Ok(_) => {}
+            Err(_) => {
+                if let Some(parent) = binding.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&binding, project_path.to_string_lossy().as_bytes())?;
+            }
+        }
 
         // Create new manager
         let manager =

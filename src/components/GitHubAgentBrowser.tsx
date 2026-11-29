@@ -18,7 +18,6 @@ import { Badge } from "@/components/ui/badge";
 import { api, type GitHubAgentFile, type AgentExport, type Agent } from "@/lib/api";
 import { type AgentIconName } from "./CCAgents";
 import { ICON_MAP } from "./IconPicker";
-import { openUrl } from "@tauri-apps/plugin-opener";
 
 interface GitHubAgentBrowserProps {
   isOpen: boolean;
@@ -152,7 +151,7 @@ export const GitHubAgentBrowser: React.FC<GitHubAgentBrowserProps> = ({
   const handleGitHubLinkClick = async (e: React.MouseEvent) => {
     e.preventDefault();
     try {
-      await openUrl("https://github.com/getAsterisk/opcode/tree/main/cc_agents");
+      await api.openExternal("https://github.com/getAsterisk/opcode/tree/main/cc_agents");
     } catch (error) {
       console.error('Failed to open GitHub link:', error);
     }

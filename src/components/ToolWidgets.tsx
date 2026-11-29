@@ -1,3 +1,4 @@
+import { api } from "@/lib/api";
 import React, { useState } from "react";
 import { 
   CheckCircle2, 
@@ -59,7 +60,6 @@ import * as Diff from 'diff';
 import { Card, CardContent } from "@/components/ui/card";
 import { detectLinks, makeLinksClickable } from "@/lib/linkDetector";
 import ReactMarkdown from "react-markdown";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Input } from "@/components/ui/input";
 import { motion, AnimatePresence } from "framer-motion";
@@ -2148,7 +2148,7 @@ export const WebSearchWidget: React.FC<{
   
   const handleLinkClick = async (url: string) => {
     try {
-      await openUrl(url);
+      await api.openExternal(url);
     } catch (error) {
       console.error('Failed to open URL:', error);
     }
@@ -2368,7 +2368,7 @@ export const WebFetchWidget: React.FC<{
   
   const handleUrlClick = async () => {
     try {
-      await openUrl(url);
+      await api.openExternal(url);
     } catch (error) {
       console.error('Failed to open URL:', error);
     }

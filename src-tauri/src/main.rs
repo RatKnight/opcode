@@ -59,7 +59,7 @@ use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
 /// RatKnight fork: keep the app window on the app. Any other navigation (e.g.
 /// clicking a link in rendered markdown) is cancelled and, for http(s) links,
 /// opened in the default browser instead.
-fn navigation_guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+fn navigation_guard() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri::plugin::Builder::new("navigation-guard")
         .on_navigation(|_webview, url| {
             let internal = match (url.scheme(), url.host_str()) {
@@ -71,7 +71,11 @@ fn navigation_guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
             if !internal {
                 log::warn!("Blocked in-app navigation to {}", url);
                 if matches!(url.scheme(), "http" | "https") {
-                    let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
+                    let app = _webview.app_handle().clone();
+                    let url = url.to_string();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = security::open_external(&app, &url).await;
+                    });
                 }
             }
             internal
@@ -217,6 +221,8 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            // Links (opened by Rust, unknown sites confirmed)
+            security::open_external_url,
             // Per-chat permissions
             get_chat_permissions,
             set_chat_full_access,

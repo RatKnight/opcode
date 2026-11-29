@@ -1046,13 +1046,18 @@ export const api = {
     return apiCall("resume_claude_code", { projectPath, sessionId, prompt, model });
   },
 
+  /** Open an http(s) link in the browser (Rust asks first for unknown sites). */
+  async openExternal(url: string): Promise<void> {
+    return apiCall("open_external_url", { url });
+  },
+
   /**
    * RatKnight fork: per-chat permissions held in the Rust backend.
    */
   async getChatPermissions(sessionId: string | null): Promise<{
     mode: string;
     allowed: string[];
-    denials: { tool_name: string; rule: string; summary: string }[];
+    denials: { tool_name: string; rule: string | null; summary: string }[];
   }> {
     return apiCall("get_chat_permissions", { sessionId });
   },

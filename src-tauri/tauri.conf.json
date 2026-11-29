@@ -27,18 +27,24 @@
       "csp": "default-src 'self'; img-src 'self' asset: https://asset.localhost blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ipc: https://ipc.localhost; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
       "assetProtocol": {
         "enable": true,
-        "scope": [
-          "$HOME/**/*.png",
-          "$HOME/**/*.jpg",
-          "$HOME/**/*.jpeg",
-          "$HOME/**/*.gif",
-          "$HOME/**/*.webp",
-          "$TEMP/**/*.png",
-          "$TEMP/**/*.jpg",
-          "$TEMP/**/*.jpeg",
-          "$TEMP/**/*.gif",
-          "$TEMP/**/*.webp"
-        ]
+        "scope": {
+          "allow": [
+            "$HOME/**/*.png",
+            "$HOME/**/*.jpg",
+            "$HOME/**/*.jpeg",
+            "$HOME/**/*.gif",
+            "$HOME/**/*.webp",
+            "$TEMP/**/*.png",
+            "$TEMP/**/*.jpg",
+            "$TEMP/**/*.jpeg",
+            "$TEMP/**/*.gif",
+            "$TEMP/**/*.webp"
+          ],
+          "deny": [
+            "$HOME/.*/**",
+            "$HOME/.*"
+          ]
+        }
       }
     }
   },

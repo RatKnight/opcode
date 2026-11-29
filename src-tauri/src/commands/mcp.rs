@@ -165,7 +165,7 @@ pub async fn mcp_add(
             name,
             transport,
             scope,
-            crate::security::redact(&what),
+            what,
             if env_keys.is_empty() { "none".to_string() } else { format!("{:?}", env_keys) }
         ),
         "Add server",
@@ -481,7 +481,7 @@ pub async fn mcp_add_json(
             "Add MCP server \"{}\" ({} scope) with this configuration?\n\n{}\n\nClaude will start this automatically in its sessions.",
             name,
             scope,
-            crate::security::redact(&json_config)
+            json_config
         ),
         "Add server",
     )
@@ -750,7 +750,7 @@ pub async fn mcp_get_server_status() -> Result<HashMap<String, ServerStatus>, St
 pub async fn mcp_read_project_config(project_path: String) -> Result<MCPProjectConfig, String> {
     info!("Reading .mcp.json from project: {}", project_path);
 
-    let project = crate::security::require_already_approved(std::path::Path::new(&project_path))?;
+    let project = crate::security::require_already_approved(std::path::Path::new(&project_path)).await?;
     let mcp_json_path = project.join(".mcp.json");
 
     if !mcp_json_path.exists() {
@@ -795,7 +795,7 @@ pub async fn mcp_save_project_config(
         &format!(
             "Write {} with these MCP servers? Claude starts them automatically in this project.\n\n{}",
             mcp_json_path.display(),
-            crate::security::redact(&json_content)
+            json_content
         ),
         "Save",
     )

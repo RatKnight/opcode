@@ -471,6 +471,10 @@ fn check_writable(table_name: &str) -> Result<(), String> {
     if table_name == "app_settings" {
         return Err("app_settings can only be changed from Settings".to_string());
     }
+    // Run records hold session ids and paths used to find files; read-only here.
+    if table_name == "agent_runs" {
+        return Err("agent_runs is read-only in the table editor".to_string());
+    }
     Ok(())
 }
 

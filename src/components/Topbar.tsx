@@ -141,8 +141,10 @@ export const Topbar: React.FC<TopbarProps> = ({
               </Button>
               <a
                 href="https://www.anthropic.com/claude-code"
-                target="_blank"
-                rel="noopener noreferrer"
+                onClick={(e) => {
+                  e.preventDefault();
+                  api.openExternal("https://www.anthropic.com/claude-code");
+                }}
                 className="flex items-center space-x-1 text-xs text-primary hover:underline"
               >
                 <span>Install Claude Code</span>

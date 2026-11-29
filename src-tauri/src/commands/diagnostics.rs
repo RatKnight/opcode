@@ -25,8 +25,8 @@ static WRITE_LOCK: Mutex<()> = Mutex::new(());
 /// Property names whose values are content, not diagnostics. Only their
 /// length is kept.
 const CONTENT_KEYS: &[&str] = &[
-    "prompt", "content", "message", "error_message", "output", "command", "query", "text",
-    "stack", "stack_trace", "input", "result", "body", "path", "file", "url",
+    "prompt", "content", "message", "error", "detail", "output", "command", "query", "text",
+    "stack", "trace", "input", "result", "body", "path", "file", "url", "name", "description",
 ];
 const MAX_STRING: usize = 200;
 const MAX_PROPERTIES: usize = 40;
@@ -75,8 +75,10 @@ fn sanitize_event(event: &Value) -> Option<Value> {
             if !plain_key(k) {
                 continue;
             }
-            let lower = k.to_ascii_lowercase();
-            if CONTENT_KEYS.iter().any(|c| lower == *c || lower.ends_with(&format!("_{c}"))) {
+            // Match camelCase and snake_case alike (errorMessage, error_message).
+            let lower = k.to_ascii_lowercase().replace('_', "");
+            let safe = matches!(k.as_str(), "tool_name" | "tools_used" | "model" | "screen_name" | "error_type" | "error_code");
+            if !safe && CONTENT_KEYS.iter().any(|c| lower.contains(&c.replace('_', ""))) {
                 if let Value::String(s) = v {
                     props.insert(format!("{k}_len"), Value::from(s.chars().count()));
                 }

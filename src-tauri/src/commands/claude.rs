@@ -637,7 +637,21 @@ pub async fn list_projects() -> Result<Vec<Project>, String> {
 /// Paths of all projects Claude Code has sessions for (RatKnight fork: used to
 /// pre-approve project folders).
 pub(crate) fn known_project_paths() -> Result<Vec<String>, String> {
-    Ok(list_projects_blocking()?.into_iter().map(|p| p.path).collect())
+    // Only folders recorded as `cwd` in a real session file count; names
+    // decoded from directory names are not trusted.
+    let projects_dir = get_claude_dir().map_err(|e| e.to_string())?.join("projects");
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(&projects_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Ok(cwd) = get_project_path_from_sessions(&path) {
+                    out.push(cwd);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn list_projects_blocking() -> Result<Vec<Project>, String> {
@@ -1102,7 +1116,7 @@ pub async fn save_claude_settings(
                 .get(key)
                 .map(|v| serde_json::to_string(v).unwrap_or_default())
                 .unwrap_or_else(|| "(removed)".to_string());
-            changed.push(format!("{key}: {}", crate::security::redact(&shown)));
+            changed.push(format!("{key}: {}", shown));
         }
     }
     if !changed.is_empty() {
@@ -1306,7 +1320,7 @@ pub(crate) fn with_permission_mode(mut args: Vec<String>, full_permissions: bool
         log::info!("Full permissions for this run: --dangerously-skip-permissions");
         args.push("--dangerously-skip-permissions".to_string());
     }
-    args
+    super::permissions::prompt_last(args)
 }
 
 /// Execute a new interactive Claude Code session with streaming output
@@ -2022,6 +2036,7 @@ pub async fn create_checkpoint(
 /// Restores a session to a specific checkpoint
 #[tauri::command]
 pub async fn restore_checkpoint(
+    handle: AppHandle,
     app: tauri::State<'_, crate::checkpoint::state::CheckpointState>,
     checkpoint_id: String,
     session_id: String,
@@ -2043,8 +2058,20 @@ pub async fn restore_checkpoint(
         .await
         .map_err(|e| format!("Failed to get checkpoint manager: {}", e))?;
 
+    // RatKnight fork: show exactly what will be deleted/overwritten first.
+    let plan = manager
+        .plan_restore(&checkpoint_id)
+        .await
+        .map_err(|e| format!("Failed to restore checkpoint: {}", e))?;
+    crate::security::require_confirm(
+        &handle,
+        "Restore this checkpoint?",
+        &plan.describe(),
+        "Restore",
+    )
+    .await?;
     let result = manager
-        .restore_checkpoint(&checkpoint_id)
+        .apply_restore(plan)
         .await
         .map_err(|e| format!("Failed to restore checkpoint: {}", e))?;
 
@@ -2093,6 +2120,7 @@ pub async fn list_checkpoints(
 /// Forks a new timeline branch from a checkpoint
 #[tauri::command]
 pub async fn fork_from_checkpoint(
+    handle: AppHandle,
     app: tauri::State<'_, crate::checkpoint::state::CheckpointState>,
     checkpoint_id: String,
     session_id: String,
@@ -2107,8 +2135,28 @@ pub async fn fork_from_checkpoint(
         new_session_id
     );
     crate::security::validate_id("session id", &new_session_id)?;
+    crate::security::validate_id("session id", &session_id)?;
+    crate::security::validate_id("project id", &project_id)?;
+    crate::security::validate_id("checkpoint id", &checkpoint_id)?;
 
     let claude_dir = get_claude_dir().map_err(|e| e.to_string())?;
+
+    // Create manager for the new session and confirm what the fork's restore
+    // will change before touching anything.
+    let manager = app
+        .get_or_create_manager(
+            new_session_id.clone(),
+            project_id.clone(),
+            PathBuf::from(&project_path),
+        )
+        .await
+        .map_err(|e| format!("Failed to get checkpoint manager: {}", e))?;
+    let plan = manager
+        .plan_restore(&checkpoint_id)
+        .await
+        .map_err(|e| format!("Failed to fork checkpoint: {}", e))?;
+    crate::security::require_confirm(&handle, "Fork from this checkpoint?", &plan.describe(), "Fork")
+        .await?;
 
     // First, copy the session file to the new session
     let source_session_path = claude_dir
@@ -2124,16 +2172,6 @@ pub async fn fork_from_checkpoint(
         fs::copy(&source_session_path, &new_session_path)
             .map_err(|e| format!("Failed to copy session file: {}", e))?;
     }
-
-    // Create manager for the new session
-    let manager = app
-        .get_or_create_manager(
-            new_session_id.clone(),
-            project_id,
-            PathBuf::from(&project_path),
-        )
-        .await
-        .map_err(|e| format!("Failed to get checkpoint manager: {}", e))?;
 
     manager
         .fork_from_checkpoint(&checkpoint_id, description)
@@ -2216,6 +2254,14 @@ pub async fn get_checkpoint_diff(
         from_checkpoint_id,
         to_checkpoint_id
     );
+    for (kind, v) in [
+        ("checkpoint id", &from_checkpoint_id),
+        ("checkpoint id", &to_checkpoint_id),
+        ("session id", &session_id),
+        ("project id", &project_id),
+    ] {
+        crate::security::validate_id(kind, v)?;
+    }
 
     let claude_dir = get_claude_dir().map_err(|e| e.to_string())?;
     let storage = CheckpointStorage::new(claude_dir);
@@ -2332,6 +2378,7 @@ pub async fn check_auto_checkpoint(
 /// Triggers cleanup of old checkpoints
 #[tauri::command]
 pub async fn cleanup_old_checkpoints(
+    handle: AppHandle,
     app: tauri::State<'_, crate::checkpoint::state::CheckpointState>,
     session_id: String,
     project_id: String,
@@ -2353,6 +2400,21 @@ pub async fn cleanup_old_checkpoints(
         .await
         .map_err(|e| format!("Failed to get checkpoint manager: {}", e))?;
 
+    let existing = manager.list_checkpoints().await.len();
+    if existing > keep_count {
+        crate::security::require_confirm(
+            &handle,
+            "Delete old checkpoints?",
+            &format!(
+                "Delete {} of {} checkpoints for this session, keeping the newest {}? Deleted checkpoints can't be restored.",
+                existing - keep_count,
+                existing,
+                keep_count
+            ),
+            "Delete checkpoints",
+        )
+        .await?;
+    }
     manager
         .storage
         .cleanup_old_checkpoints(&project_id, &session_id, keep_count)
@@ -2488,7 +2550,7 @@ pub async fn get_hooks_config(
 ) -> Result<serde_json::Value, String> {
     let project_path = match project_path {
         Some(p) => Some(
-            crate::security::require_already_approved(std::path::Path::new(&p))?
+            crate::security::require_already_approved(std::path::Path::new(&p)).await?
                 .to_string_lossy()
                 .into_owned(),
         ),
@@ -2569,7 +2631,7 @@ pub async fn update_hooks_config(
             "These hooks run shell commands automatically during Claude sessions ({} scope{}).\n\n{}",
             scope,
             project_path.as_deref().map(|p| format!(", {p}")).unwrap_or_default(),
-            crate::security::redact(&shown)
+            shown
         ),
         "Save hooks",
     )

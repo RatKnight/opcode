@@ -64,9 +64,40 @@ pub async fn get_proxy_settings(db: State<'_, AgentDb>) -> Result<ProxySettings,
 /// Save proxy settings to the database
 #[tauri::command]
 pub async fn save_proxy_settings(
+    app: tauri::AppHandle,
     db: State<'_, AgentDb>,
     settings: ProxySettings,
 ) -> Result<(), String> {
+    // RatKnight fork: a proxy sees all of Claude's traffic, so confirm natively
+    // when proxying gets turned on or a proxy address changes.
+    let read = |conn: &rusqlite::Connection, key: &str| -> String {
+        conn.query_row("SELECT value FROM app_settings WHERE key = ?1", [key], |r| r.get::<_, String>(0))
+            .unwrap_or_default()
+    };
+    let changed = {
+        let conn = db.0.lock().map_err(|e| e.to_string())?;
+        let was_enabled = read(&conn, "proxy_enabled") == "true";
+        settings.enabled
+            && (!was_enabled
+                || read(&conn, "proxy_http") != settings.http_proxy.clone().unwrap_or_default()
+                || read(&conn, "proxy_https") != settings.https_proxy.clone().unwrap_or_default()
+                || read(&conn, "proxy_all") != settings.all_proxy.clone().unwrap_or_default())
+    };
+    if changed {
+        let show = |v: &Option<String>| v.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "(none)".into());
+        crate::security::require_confirm(
+            &app,
+            "Send Claude's traffic through a proxy?",
+            &format!(
+                "All of Claude's network traffic will go through:\n\nHTTP: {}\nHTTPS: {}\nALL: {}\n\nOnly continue if you set up this proxy yourself.",
+                show(&settings.http_proxy),
+                show(&settings.https_proxy),
+                show(&settings.all_proxy)
+            ),
+            "Use proxy",
+        )
+        .await?;
+    }
     let conn = db.0.lock().map_err(|e| e.to_string())?;
 
     // Save each setting

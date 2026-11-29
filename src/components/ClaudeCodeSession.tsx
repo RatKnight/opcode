@@ -505,6 +505,8 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
         lastModelRef.current,
       );
     } catch (err) {
+      const msg = typeof err === 'string' ? err : err instanceof Error ? err.message : '';
+      if (msg && !msg.startsWith('Cancelled')) setError(msg);
       console.warn('Approval not given:', err);
     } finally {
       setApproving(false);

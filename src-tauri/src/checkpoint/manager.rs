@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeZone, Utc};
-use log;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -14,6 +13,45 @@ use super::{
 };
 
 /// Manages checkpoint operations for a session
+/// What a restore will do, worked out before anything changes.
+pub struct RestorePlan {
+    pub checkpoint: crate::checkpoint::Checkpoint,
+    pub checkpoint_id: String,
+    pub messages: String,
+    pub project_root: PathBuf,
+    pub target: std::collections::HashMap<PathBuf, FileSnapshot>,
+    pub deletes: Vec<PathBuf>,
+    pub writes: Vec<PathBuf>,
+    pub skipped: Vec<String>,
+}
+
+impl RestorePlan {
+    /// Text for the confirmation dialog.
+    pub fn describe(&self) -> String {
+        let list = |v: &Vec<PathBuf>| {
+            let mut out = String::new();
+            for p in v.iter().take(25) {
+                out.push_str(&format!("  • {}\n", p.display()));
+            }
+            if v.len() > 25 {
+                out.push_str(&format!("  … and {} more\n", v.len() - 25));
+            }
+            out
+        };
+        let mut t = format!("Project: {}\n\n", self.project_root.display());
+        if self.deletes.is_empty() && self.writes.is_empty() {
+            t.push_str("No files need to change.\n");
+        }
+        if !self.deletes.is_empty() {
+            t.push_str(&format!("DELETE {} file(s):\n{}\n", self.deletes.len(), list(&self.deletes)));
+        }
+        if !self.writes.is_empty() {
+            t.push_str(&format!("Overwrite or create {} file(s):\n{}", self.writes.len(), list(&self.writes)));
+        }
+        t
+    }
+}
+
 pub struct CheckpointManager {
     project_id: String,
     session_id: String,
@@ -477,7 +515,11 @@ impl CheckpointManager {
     fn safe_rel(&self, path: &std::path::Path) -> Result<PathBuf> {
         use std::path::Component;
         let rel = if path.is_absolute() {
-            path.strip_prefix(&self.project_path)
+            let canon = crate::security::canonicalize_lenient(path).unwrap_or_else(|_| path.to_path_buf());
+            let root = self.project_path.canonicalize().unwrap_or_else(|_| self.project_path.clone());
+            canon
+                .strip_prefix(&root)
+                .or_else(|_| path.strip_prefix(&self.project_path))
                 .map_err(|_| anyhow::anyhow!("{} is outside the project", path.display()))?
                 .to_path_buf()
         } else {
@@ -504,20 +546,21 @@ impl CheckpointManager {
         false
     }
 
-    /// Restore a checkpoint.
+    /// Work out what restoring `checkpoint_id` would change, without changing
+    /// anything. All content is loaded and verified here.
     ///
     /// RatKnight fork rewrite. Upstream compared the project against the
     /// target checkpoint alone (which only holds files changed since the one
-    /// before) and deleted everything else, and restored binaries as "".
-    /// Here:
+    /// before), deleted everything else, and restored binaries as "". Here:
     /// 1. the full file state at the target is rebuilt by applying every
     ///    checkpoint from the root down to it;
     /// 2. only files that some checkpoint in this session recorded are ever
     ///    deleted; files the session never tracked are left alone;
-    /// 3. all content is loaded and hash-checked before anything is touched;
-    /// 4. every write stays inside the project and never follows symlinks.
-    pub async fn restore_checkpoint(&self, checkpoint_id: &str) -> Result<CheckpointResult> {
+    /// 3. snapshots from older builds that lost binary content are refused;
+    /// 4. writes stay inside the project and never go through symlinks.
+    pub async fn plan_restore(&self, checkpoint_id: &str) -> Result<RestorePlan> {
         use std::collections::{HashMap, HashSet};
+        crate::security::validate_id("checkpoint id", checkpoint_id).map_err(anyhow::Error::msg)?;
 
         let (checkpoint, _, messages) =
             self.storage
@@ -535,19 +578,24 @@ impl CheckpointManager {
         let mut all_checkpoints = Vec::new();
         Self::collect_checkpoints_from_node(root, &mut all_checkpoints);
 
-        // 1. Target state (content loaded and verified now, before any change).
+        let empty_hash = storage::CheckpointStorage::calculate_file_hash(b"");
         let mut target: HashMap<PathBuf, FileSnapshot> = HashMap::new();
         for id in &chain {
             let (_, snaps, _) = self
                 .storage
                 .load_checkpoint(&self.project_id, &self.session_id, id)?;
             for snap in snaps {
+                if !snap.is_deleted && snap.size > 0 && snap.hash == empty_hash {
+                    anyhow::bail!(
+                        "{} was saved by an older opcode that lost its contents (binary file); this checkpoint can't be restored safely",
+                        snap.file_path.display()
+                    );
+                }
                 let rel = self.safe_rel(&snap.file_path)?;
                 target.insert(rel, snap);
             }
         }
 
-        // 2. Every path this session's checkpoints ever recorded.
         let mut tracked: HashSet<PathBuf> = target.keys().cloned().collect();
         for c in &all_checkpoints {
             for p in self
@@ -564,30 +612,71 @@ impl CheckpointManager {
             .project_path
             .canonicalize()
             .context("Project folder not found")?;
-        let inside = |rel: &PathBuf| -> Result<PathBuf> {
-            let full = project_root.join(rel);
-            // Refuse to write through a symlinked file or parent directory.
-            let mut cur = project_root.clone();
-            for part in rel.components() {
-                cur.push(part);
-                if fs::symlink_metadata(&cur).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
-                    anyhow::bail!("{} goes through a symlink", rel.display());
-                }
+        let mut deletes = Vec::new();
+        let mut writes = Vec::new();
+        let mut skipped = Vec::new();
+        for rel in &tracked {
+            if target.get(rel).is_some_and(|s| !s.is_deleted) {
+                continue;
             }
-            Ok(full)
-        };
+            match Self::inside(&project_root, rel) {
+                Ok(full) if full.is_file() => deletes.push(rel.clone()),
+                Ok(_) => {}
+                Err(e) => skipped.push(e.to_string()),
+            }
+        }
+        for (rel, snap) in &target {
+            if snap.is_deleted {
+                continue;
+            }
+            match Self::inside(&project_root, rel) {
+                Ok(full) => {
+                    let same = fs::read(&full)
+                        .map(|cur| storage::CheckpointStorage::calculate_file_hash(&cur) == snap.hash)
+                        .unwrap_or(false);
+                    if !same {
+                        writes.push(rel.clone());
+                    }
+                }
+                Err(e) => skipped.push(e.to_string()),
+            }
+        }
+        deletes.sort();
+        writes.sort();
+        Ok(RestorePlan {
+            checkpoint,
+            checkpoint_id: checkpoint_id.to_string(),
+            messages,
+            project_root,
+            target,
+            deletes,
+            writes,
+            skipped,
+        })
+    }
 
-        let mut warnings = Vec::new();
+    /// Path inside the project that doesn't pass through a symlink.
+    fn inside(project_root: &std::path::Path, rel: &PathBuf) -> Result<PathBuf> {
+        let mut cur = project_root.to_path_buf();
+        for part in rel.components() {
+            cur.push(part);
+            if fs::symlink_metadata(&cur).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                anyhow::bail!("{} goes through a symlink, skipped", rel.display());
+            }
+        }
+        Ok(project_root.join(rel))
+    }
+
+    /// Carry out a plan from [`plan_restore`].
+    pub async fn apply_restore(&self, plan: RestorePlan) -> Result<CheckpointResult> {
+        use std::collections::HashSet;
+        let RestorePlan { checkpoint, checkpoint_id, messages, project_root, target, deletes, writes, skipped } = plan;
+        let mut warnings = skipped;
         let mut files_processed = 0;
         let mut touched_dirs: HashSet<PathBuf> = HashSet::new();
 
-        // 3a. Delete tracked files that don't exist at the target.
-        for rel in &tracked {
-            let keep = target.get(rel).is_some_and(|s| !s.is_deleted);
-            if keep {
-                continue;
-            }
-            let full = match inside(rel) {
+        for rel in &deletes {
+            let full = match Self::inside(&project_root, rel) {
                 Ok(f) => f,
                 Err(e) => {
                     warnings.push(e.to_string());
@@ -601,30 +690,21 @@ impl CheckpointManager {
                         if let Some(parent) = full.parent() {
                             touched_dirs.insert(parent.to_path_buf());
                         }
-                        log::info!("Restore removed {}", rel.display());
                     }
                     Err(e) => warnings.push(format!("Failed to delete {}: {}", rel.display(), e)),
                 }
             }
         }
 
-        // 3b. Write files whose current content differs from the target.
-        for (rel, snap) in &target {
-            if snap.is_deleted {
-                continue;
-            }
-            let full = match inside(rel) {
+        for rel in &writes {
+            let Some(snap) = target.get(rel) else { continue };
+            let full = match Self::inside(&project_root, rel) {
                 Ok(f) => f,
                 Err(e) => {
                     warnings.push(e.to_string());
                     continue;
                 }
             };
-            if let Ok(current) = fs::read(&full) {
-                if storage::CheckpointStorage::calculate_file_hash(&current) == snap.hash {
-                    continue;
-                }
-            }
             let result = (|| -> Result<()> {
                 if let Some(parent) = full.parent() {
                     fs::create_dir_all(parent).context("Failed to create parent directories")?;
@@ -644,7 +724,7 @@ impl CheckpointManager {
             }
         }
 
-        // 3c. Remove folders left empty by deletions, never the project root.
+        // Remove folders left empty by deletions, never the project root.
         for dir in touched_dirs {
             let mut cur = dir;
             while cur != project_root && cur.starts_with(&project_root) {
@@ -659,18 +739,15 @@ impl CheckpointManager {
             }
         }
 
-        // Update current messages
         let mut current_messages = self.current_messages.write().await;
         current_messages.clear();
         for line in messages.lines() {
             current_messages.push(line.to_string());
         }
 
-        // Update timeline
         let mut timeline = self.timeline.write().await;
-        timeline.current_checkpoint_id = Some(checkpoint_id.to_string());
+        timeline.current_checkpoint_id = Some(checkpoint_id);
 
-        // Update file tracker to the restored state
         let mut tracker = self.file_tracker.write().await;
         tracker.tracked_files.clear();
         for (rel, snap) in &target {
@@ -688,10 +765,17 @@ impl CheckpointManager {
         }
 
         Ok(CheckpointResult {
-            checkpoint: checkpoint.clone(),
+            checkpoint,
             files_processed,
             warnings,
         })
+    }
+
+    /// Plan and apply a restore with no confirmation (tests and internal use;
+    /// the Tauri commands confirm the plan with the user first).
+    pub async fn restore_checkpoint(&self, checkpoint_id: &str) -> Result<CheckpointResult> {
+        let plan = self.plan_restore(checkpoint_id).await?;
+        self.apply_restore(plan).await
     }
 
     /// Get the current timeline
