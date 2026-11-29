@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { modelLabel } from "@/lib/models";
 import { motion } from "framer-motion";
 import { 
   ArrowLeft, 
@@ -327,7 +328,7 @@ export const AgentRunView: React.FC<AgentRunViewProps> = ({
                 <h3 className="text-sm font-medium">Task:</h3>
                 <p className="text-sm text-muted-foreground flex-1">{run.task}</p>
                 <Badge variant="outline" className="text-xs">
-                  {run.model === 'opus' ? 'Claude 4 Opus' : 'Claude 4 Sonnet'}
+                  {modelLabel(run.model)}
                 </Badge>
               </div>
               

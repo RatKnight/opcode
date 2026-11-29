@@ -173,11 +173,19 @@ pub fn prompt_last(mut args: Vec<String>) -> Vec<String> {
     if let Some(i) = args.iter().position(|a| a == "-p") {
         if i + 1 < args.len() {
             let prompt = args.remove(i + 1);
+            drop_default_model(&mut args);
             args.push("--".to_string());
             args.push(prompt);
         }
     }
     args
+}
+
+/// The model picker's "My default" means: pass no --model flag at all.
+fn drop_default_model(args: &mut Vec<String>) {
+    if let Some(i) = args.windows(2).position(|w| w[0] == "--model" && w[1] == "default") {
+        args.drain(i..i + 2);
+    }
 }
 
 /// An absolute, rule-safe path that is not in a protected folder.
@@ -467,6 +475,19 @@ pub async fn approve_denied_tools(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn default_model_sends_no_flag() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            prompt_last(v(&["-p", "default", "--model", "default", "--verbose"])),
+            v(&["-p", "--verbose", "--", "default"])
+        );
+        assert_eq!(
+            prompt_last(v(&["-p", "hi", "--model", "opus"])),
+            v(&["-p", "--model", "opus", "--", "hi"])
+        );
+    }
 
     #[test]
     fn rules() {

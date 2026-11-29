@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { modelLabel } from "@/lib/models";
 import { motion, AnimatePresence } from 'framer-motion';
 import { Bot, Plus, Loader2, Play, Clock, CheckCircle, XCircle, Trash2, Import, ChevronDown, FileJson, Globe, Download } from 'lucide-react';
 import {
@@ -372,7 +373,7 @@ export const AgentsModal: React.FC<AgentsModalProps> = ({ open, onOpenChange }) 
                               <div className="flex items-center gap-4 mt-2 text-xs text-muted-foreground">
                                 <span>Started: {formatISOTimestamp(run.created_at)}</span>
                                 <Badge variant="outline" className="text-xs">
-                                  {run.model === 'opus' ? 'Claude 4 Opus' : 'Claude 4 Sonnet'}
+                                  {modelLabel(run.model)}
                                 </Badge>
                               </div>
                             </div>
