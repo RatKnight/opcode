@@ -109,7 +109,7 @@ impl CheckpointStorage {
         if !content_file.exists() {
             // Compress and save file content
             let compressed_content =
-                encode_all(snapshot.content.as_bytes(), self.compression_level)
+                encode_all(&snapshot.content[..], self.compression_level)
                     .context("Failed to compress file content")?;
             fs::write(&content_file, compressed_content)
                 .context("Failed to write file content to pool")?;
@@ -129,12 +129,10 @@ impl CheckpointStorage {
             "size": snapshot.size,
         });
 
-        // Use a sanitized filename for the reference
-        let safe_filename = snapshot
-            .file_path
-            .to_string_lossy()
-            .replace('/', "_")
-            .replace('\\', "_");
+        // Name the reference after a hash of the path. Upstream replaced '/'
+        // with '_', so "a/b" and "a_b" overwrote each other's reference.
+        let safe_filename =
+            Self::calculate_file_hash(snapshot.file_path.to_string_lossy().as_bytes());
         let ref_path = checkpoint_refs_dir.join(format!("{}.json", safe_filename));
 
         fs::write(&ref_path, serde_json::to_string_pretty(&ref_metadata)?)
@@ -207,20 +205,26 @@ impl CheckpointStorage {
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("Missing hash in reference"))?;
 
-            // Load content from pool
-            let content_file = content_pool_dir.join(hash);
-            let content = if content_file.exists() {
-                let compressed_content =
-                    fs::read(&content_file).context("Failed to read file content from pool")?;
-                String::from_utf8(
-                    decode_all(&compressed_content[..])
-                        .context("Failed to decompress file content")?,
-                )
-                .context("Invalid UTF-8 in file content")?
+            let is_deleted = ref_metadata["is_deleted"].as_bool().unwrap_or(false);
+
+            // Load content from pool. RatKnight fork: missing or corrupt
+            // content is an error, never an empty file.
+            let content = if is_deleted {
+                Vec::new()
             } else {
-                // Handle missing content gracefully
-                log::warn!("Content file missing for hash: {}", hash);
-                String::new()
+                if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                    anyhow::bail!("Invalid content hash in checkpoint reference");
+                }
+                let content_file = content_pool_dir.join(hash);
+                let compressed_content = fs::read(&content_file).with_context(|| {
+                    format!("Checkpoint content missing for {}", ref_metadata["path"])
+                })?;
+                let bytes = decode_all(&compressed_content[..])
+                    .context("Failed to decompress file content")?;
+                if Self::calculate_file_hash(&bytes) != hash {
+                    anyhow::bail!("Checkpoint content is corrupt for {}", ref_metadata["path"]);
+                }
+                bytes
             };
 
             snapshots.push(FileSnapshot {
@@ -228,13 +232,39 @@ impl CheckpointStorage {
                 file_path: PathBuf::from(ref_metadata["path"].as_str().unwrap_or("")),
                 content,
                 hash: hash.to_string(),
-                is_deleted: ref_metadata["is_deleted"].as_bool().unwrap_or(false),
+                is_deleted,
                 permissions: ref_metadata["permissions"].as_u64().map(|p| p as u32),
                 size: ref_metadata["size"].as_u64().unwrap_or(0),
             });
         }
 
         Ok(snapshots)
+    }
+
+    /// Paths recorded by a checkpoint, without loading file contents.
+    pub fn list_snapshot_paths(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<Vec<PathBuf>> {
+        let paths = CheckpointPaths::new(&self.claude_dir, project_id, session_id);
+        let refs_dir = paths.files_dir.join("refs").join(checkpoint_id);
+        let mut out = Vec::new();
+        if !refs_dir.exists() {
+            return Ok(out);
+        }
+        for entry in fs::read_dir(&refs_dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let meta: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+            if let Some(p) = meta["path"].as_str() {
+                out.push(PathBuf::from(p));
+            }
+        }
+        Ok(out)
     }
 
     /// Save timeline to disk
@@ -313,9 +343,9 @@ impl CheckpointStorage {
     }
 
     /// Calculate hash of file content
-    pub fn calculate_file_hash(content: &str) -> String {
+    pub fn calculate_file_hash(content: &[u8]) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(content.as_bytes());
+        hasher.update(content);
         format!("{:x}", hasher.finalize())
     }
 

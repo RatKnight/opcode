@@ -114,12 +114,20 @@ impl CheckpointManager {
 
     /// Track a file modification
     pub async fn track_file_modification(&self, file_path: &str) -> Result<()> {
+        // RatKnight fork: Claude's tools report absolute paths. Track them
+        // relative to the project, and ignore anything outside it.
+        let rel = match self.safe_rel(std::path::Path::new(file_path)) {
+            Ok(rel) => rel,
+            Err(_) => return Ok(()),
+        };
+        let file_path = rel.to_string_lossy().into_owned();
+        let file_path = file_path.as_str();
         let mut tracker = self.file_tracker.write().await;
         let full_path = self.project_path.join(file_path);
 
         // Read current file state
-        let (hash, exists, _size, modified) = if full_path.exists() {
-            let content = fs::read_to_string(&full_path).unwrap_or_default();
+        let (hash, exists, _size, modified) = if full_path.is_file() {
+            let content = fs::read(&full_path).unwrap_or_default();
             let metadata = fs::metadata(&full_path)?;
             let modified = metadata
                 .modified()
@@ -215,15 +223,22 @@ impl CheckpointManager {
             for entry in std::fs::read_dir(dir)? {
                 let entry = entry?;
                 let path = entry.path();
-                if path.is_dir() {
-                    // Skip hidden directories like .git
+                let file_type = entry.file_type()?;
+                if file_type.is_symlink() {
+                    // Never follow links out of the project.
+                    continue;
+                }
+                if file_type.is_dir() {
+                    // Skip hidden directories like .git, and build/dependency output
                     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        if name.starts_with('.') {
+                        if name.starts_with('.')
+                            || matches!(name, "node_modules" | "target" | "__pycache__")
+                        {
                             continue;
                         }
                     }
                     collect_files(&path, base, files)?;
-                } else if path.is_file() {
+                } else if file_type.is_file() {
                     // Compute relative path from project root
                     if let Ok(rel) = path.strip_prefix(base) {
                         files.push(rel.to_path_buf());
@@ -418,8 +433,9 @@ impl CheckpointManager {
 
             let full_path = self.project_path.join(rel_path);
 
-            let (content, exists, permissions, size, current_hash) = if full_path.exists() {
-                let content = fs::read_to_string(&full_path).unwrap_or_default();
+            let (content, exists, permissions, size, current_hash) = if full_path.is_file() {
+                let content = fs::read(&full_path)
+                    .with_context(|| format!("Failed to read {}", full_path.display()))?;
                 let current_hash = storage::CheckpointStorage::calculate_file_hash(&content);
 
                 // Don't skip based on hash - if is_modified is true, we should snapshot it
@@ -439,7 +455,7 @@ impl CheckpointManager {
                 };
                 (content, true, permissions, metadata.len(), current_hash)
             } else {
-                (String::new(), false, None, 0, String::new())
+                (Vec::new(), false, None, 0, String::new())
             };
 
             snapshots.push(FileSnapshot {
@@ -456,125 +472,190 @@ impl CheckpointManager {
         Ok(snapshots)
     }
 
-    /// Restore a checkpoint
+    /// A project-relative path with only normal components. Absolute paths
+    /// inside the project are made relative; anything else is rejected.
+    fn safe_rel(&self, path: &std::path::Path) -> Result<PathBuf> {
+        use std::path::Component;
+        let rel = if path.is_absolute() {
+            path.strip_prefix(&self.project_path)
+                .map_err(|_| anyhow::anyhow!("{} is outside the project", path.display()))?
+                .to_path_buf()
+        } else {
+            path.to_path_buf()
+        };
+        if rel.as_os_str().is_empty() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+            anyhow::bail!("Unsafe checkpoint path: {}", path.display());
+        }
+        Ok(rel)
+    }
+
+    /// Checkpoint ids from the root down to `target`.
+    fn chain_to(node: &crate::checkpoint::TimelineNode, target: &str, out: &mut Vec<String>) -> bool {
+        out.push(node.checkpoint.id.clone());
+        if node.checkpoint.id == target {
+            return true;
+        }
+        for child in &node.children {
+            if Self::chain_to(child, target, out) {
+                return true;
+            }
+        }
+        out.pop();
+        false
+    }
+
+    /// Restore a checkpoint.
+    ///
+    /// RatKnight fork rewrite. Upstream compared the project against the
+    /// target checkpoint alone (which only holds files changed since the one
+    /// before) and deleted everything else, and restored binaries as "".
+    /// Here:
+    /// 1. the full file state at the target is rebuilt by applying every
+    ///    checkpoint from the root down to it;
+    /// 2. only files that some checkpoint in this session recorded are ever
+    ///    deleted; files the session never tracked are left alone;
+    /// 3. all content is loaded and hash-checked before anything is touched;
+    /// 4. every write stays inside the project and never follows symlinks.
     pub async fn restore_checkpoint(&self, checkpoint_id: &str) -> Result<CheckpointResult> {
-        // RatKnight fork: restore is disabled until it is rewritten. Upstream's
-        // version deletes every project file missing from the checkpoint
-        // (including files that simply never changed) and restores binary
-        // files as empty text.
-        let _ = checkpoint_id;
-        anyhow::bail!("Checkpoint restore is temporarily disabled in this build (it could delete or blank project files).");
-        #[allow(unreachable_code)]
-        // Load checkpoint data
-        let (checkpoint, file_snapshots, messages) =
+        use std::collections::{HashMap, HashSet};
+
+        let (checkpoint, _, messages) =
             self.storage
                 .load_checkpoint(&self.project_id, &self.session_id, checkpoint_id)?;
 
-        // First, collect all files currently in the project to handle deletions
-        fn collect_all_project_files(
-            dir: &std::path::Path,
-            base: &std::path::Path,
-            files: &mut Vec<std::path::PathBuf>,
-        ) -> Result<(), std::io::Error> {
-            for entry in std::fs::read_dir(dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if path.is_dir() {
-                    // Skip hidden directories like .git
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        if name.starts_with('.') {
-                            continue;
-                        }
-                    }
-                    collect_all_project_files(&path, base, files)?;
-                } else if path.is_file() {
-                    // Compute relative path from project root
-                    if let Ok(rel) = path.strip_prefix(base) {
-                        files.push(rel.to_path_buf());
-                    }
+        let timeline = self.timeline.read().await.clone();
+        let root = timeline
+            .root_node
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("This session has no checkpoint timeline"))?;
+        let mut chain = Vec::new();
+        if !Self::chain_to(root, checkpoint_id, &mut chain) {
+            anyhow::bail!("Checkpoint {} is not in this session's timeline", checkpoint_id);
+        }
+        let mut all_checkpoints = Vec::new();
+        Self::collect_checkpoints_from_node(root, &mut all_checkpoints);
+
+        // 1. Target state (content loaded and verified now, before any change).
+        let mut target: HashMap<PathBuf, FileSnapshot> = HashMap::new();
+        for id in &chain {
+            let (_, snaps, _) = self
+                .storage
+                .load_checkpoint(&self.project_id, &self.session_id, id)?;
+            for snap in snaps {
+                let rel = self.safe_rel(&snap.file_path)?;
+                target.insert(rel, snap);
+            }
+        }
+
+        // 2. Every path this session's checkpoints ever recorded.
+        let mut tracked: HashSet<PathBuf> = target.keys().cloned().collect();
+        for c in &all_checkpoints {
+            for p in self
+                .storage
+                .list_snapshot_paths(&self.project_id, &self.session_id, &c.id)?
+            {
+                if let Ok(rel) = self.safe_rel(&p) {
+                    tracked.insert(rel);
                 }
             }
-            Ok(())
         }
 
-        let mut current_files = Vec::new();
-        let _ =
-            collect_all_project_files(&self.project_path, &self.project_path, &mut current_files);
-
-        // Create a set of files that should exist after restore
-        let mut checkpoint_files = std::collections::HashSet::new();
-        for snapshot in &file_snapshots {
-            if !snapshot.is_deleted {
-                checkpoint_files.insert(snapshot.file_path.clone());
+        let project_root = self
+            .project_path
+            .canonicalize()
+            .context("Project folder not found")?;
+        let inside = |rel: &PathBuf| -> Result<PathBuf> {
+            let full = project_root.join(rel);
+            // Refuse to write through a symlinked file or parent directory.
+            let mut cur = project_root.clone();
+            for part in rel.components() {
+                cur.push(part);
+                if fs::symlink_metadata(&cur).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                    anyhow::bail!("{} goes through a symlink", rel.display());
+                }
             }
-        }
+            Ok(full)
+        };
 
-        // Delete files that exist now but shouldn't exist in the checkpoint
         let mut warnings = Vec::new();
         let mut files_processed = 0;
+        let mut touched_dirs: HashSet<PathBuf> = HashSet::new();
 
-        for current_file in current_files {
-            if !checkpoint_files.contains(&current_file) {
-                // This file exists now but not in the checkpoint, so delete it
-                let full_path = self.project_path.join(&current_file);
-                match fs::remove_file(&full_path) {
+        // 3a. Delete tracked files that don't exist at the target.
+        for rel in &tracked {
+            let keep = target.get(rel).is_some_and(|s| !s.is_deleted);
+            if keep {
+                continue;
+            }
+            let full = match inside(rel) {
+                Ok(f) => f,
+                Err(e) => {
+                    warnings.push(e.to_string());
+                    continue;
+                }
+            };
+            if full.is_file() {
+                match fs::remove_file(&full) {
                     Ok(_) => {
                         files_processed += 1;
-                        log::info!("Deleted file not in checkpoint: {:?}", current_file);
+                        if let Some(parent) = full.parent() {
+                            touched_dirs.insert(parent.to_path_buf());
+                        }
+                        log::info!("Restore removed {}", rel.display());
                     }
-                    Err(e) => {
-                        warnings.push(format!(
-                            "Failed to delete {}: {}",
-                            current_file.display(),
-                            e
-                        ));
-                    }
+                    Err(e) => warnings.push(format!("Failed to delete {}: {}", rel.display(), e)),
                 }
             }
         }
 
-        // Clean up empty directories
-        fn remove_empty_dirs(
-            dir: &std::path::Path,
-            base: &std::path::Path,
-        ) -> Result<bool, std::io::Error> {
-            if dir == base {
-                return Ok(false); // Don't remove the base directory
+        // 3b. Write files whose current content differs from the target.
+        for (rel, snap) in &target {
+            if snap.is_deleted {
+                continue;
             }
-
-            let mut is_empty = true;
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if path.is_dir() {
-                    if !remove_empty_dirs(&path, base)? {
-                        is_empty = false;
-                    }
-                } else {
-                    is_empty = false;
+            let full = match inside(rel) {
+                Ok(f) => f,
+                Err(e) => {
+                    warnings.push(e.to_string());
+                    continue;
+                }
+            };
+            if let Ok(current) = fs::read(&full) {
+                if storage::CheckpointStorage::calculate_file_hash(&current) == snap.hash {
+                    continue;
                 }
             }
-
-            if is_empty {
-                fs::remove_dir(dir)?;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        }
-
-        // Clean up any empty directories left after file deletion
-        let _ = remove_empty_dirs(&self.project_path, &self.project_path);
-
-        // Restore files from checkpoint
-        for snapshot in &file_snapshots {
-            match self.restore_file_snapshot(snapshot).await {
+            let result = (|| -> Result<()> {
+                if let Some(parent) = full.parent() {
+                    fs::create_dir_all(parent).context("Failed to create parent directories")?;
+                }
+                fs::write(&full, &snap.content).context("Failed to write file")?;
+                #[cfg(unix)]
+                if let Some(mode) = snap.permissions {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&full, std::fs::Permissions::from_mode(mode & 0o777))
+                        .context("Failed to set file permissions")?;
+                }
+                Ok(())
+            })();
+            match result {
                 Ok(_) => files_processed += 1,
-                Err(e) => warnings.push(format!(
-                    "Failed to restore {}: {}",
-                    snapshot.file_path.display(),
-                    e
-                )),
+                Err(e) => warnings.push(format!("Failed to restore {}: {}", rel.display(), e)),
+            }
+        }
+
+        // 3c. Remove folders left empty by deletions, never the project root.
+        for dir in touched_dirs {
+            let mut cur = dir;
+            while cur != project_root && cur.starts_with(&project_root) {
+                let empty = fs::read_dir(&cur).map(|mut d| d.next().is_none()).unwrap_or(false);
+                if !empty || fs::remove_dir(&cur).is_err() {
+                    break;
+                }
+                match cur.parent() {
+                    Some(p) => cur = p.to_path_buf(),
+                    None => break,
+                }
             }
         }
 
@@ -589,15 +670,15 @@ impl CheckpointManager {
         let mut timeline = self.timeline.write().await;
         timeline.current_checkpoint_id = Some(checkpoint_id.to_string());
 
-        // Update file tracker
+        // Update file tracker to the restored state
         let mut tracker = self.file_tracker.write().await;
         tracker.tracked_files.clear();
-        for snapshot in &file_snapshots {
-            if !snapshot.is_deleted {
+        for (rel, snap) in &target {
+            if !snap.is_deleted {
                 tracker.tracked_files.insert(
-                    snapshot.file_path.clone(),
+                    rel.clone(),
                     FileState {
-                        last_hash: snapshot.hash.clone(),
+                        last_hash: snap.hash.clone(),
                         is_modified: false,
                         last_modified: Utc::now(),
                         exists: true,
@@ -611,37 +692,6 @@ impl CheckpointManager {
             files_processed,
             warnings,
         })
-    }
-
-    /// Restore a single file from snapshot
-    async fn restore_file_snapshot(&self, snapshot: &FileSnapshot) -> Result<()> {
-        let full_path = self.project_path.join(&snapshot.file_path);
-
-        if snapshot.is_deleted {
-            // Delete the file if it exists
-            if full_path.exists() {
-                fs::remove_file(&full_path).context("Failed to delete file")?;
-            }
-        } else {
-            // Create parent directories if needed
-            if let Some(parent) = full_path.parent() {
-                fs::create_dir_all(parent).context("Failed to create parent directories")?;
-            }
-
-            // Write file content
-            fs::write(&full_path, &snapshot.content).context("Failed to write file")?;
-
-            // Restore permissions if available
-            #[cfg(unix)]
-            if let Some(mode) = snapshot.permissions {
-                use std::os::unix::fs::PermissionsExt;
-                let permissions = std::fs::Permissions::from_mode(mode);
-                fs::set_permissions(&full_path, permissions)
-                    .context("Failed to set file permissions")?;
-            }
-        }
-
-        Ok(())
     }
 
     /// Get the current timeline
@@ -798,5 +848,71 @@ impl CheckpointManager {
             .values()
             .map(|state| state.last_modified)
             .max()
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    /// RatKnight fork: the cases upstream's restore got wrong.
+    #[tokio::test]
+    async fn restore_keeps_unchanged_and_untracked_files_and_binaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude_dir = tmp.path().join("claude");
+        let project = tmp.path().join("project");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(project.join("sub")).unwrap();
+        let binary: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+        fs::write(project.join("a.txt"), "original").unwrap();
+        fs::write(project.join("sub/untouched.txt"), "never changes").unwrap();
+        fs::write(project.join("img.bin"), &binary).unwrap();
+
+        let m = CheckpointManager::new("proj".into(), "sess".into(), project.clone(), claude_dir)
+            .await
+            .unwrap();
+        let cp1 = m.create_checkpoint(Some("one".into()), None).await.unwrap().checkpoint.id;
+
+        // Claude edits a.txt (absolute path, like its tools report) and adds new.txt.
+        fs::write(project.join("a.txt"), "changed").unwrap();
+        fs::write(project.join("new.txt"), "added later").unwrap();
+        m.track_file_modification(project.join("a.txt").to_str().unwrap()).await.unwrap();
+        let cp2 = m.create_checkpoint(Some("two".into()), None).await.unwrap().checkpoint.id;
+
+        // A file the user makes outside of any checkpoint... is still picked up
+        // by the next checkpoint walk, so create it only after the last one.
+        fs::write(project.join("mine.txt"), "user file").unwrap();
+
+        let r = m.restore_checkpoint(&cp1).await.unwrap();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(fs::read_to_string(project.join("a.txt")).unwrap(), "original");
+        assert_eq!(fs::read(project.join("img.bin")).unwrap(), binary);
+        assert_eq!(fs::read_to_string(project.join("sub/untouched.txt")).unwrap(), "never changes");
+        assert!(!project.join("new.txt").exists(), "file added after cp1 should be removed");
+        assert!(project.join("mine.txt").exists(), "never-checkpointed file must be kept");
+
+        // Going forward again: upstream deleted every file not changed in cp2.
+        let r = m.restore_checkpoint(&cp2).await.unwrap();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(fs::read_to_string(project.join("a.txt")).unwrap(), "changed");
+        assert_eq!(fs::read_to_string(project.join("new.txt")).unwrap(), "added later");
+        assert_eq!(fs::read_to_string(project.join("sub/untouched.txt")).unwrap(), "never changes");
+        assert_eq!(fs::read(project.join("img.bin")).unwrap(), binary);
+        assert!(project.join("mine.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn paths_outside_project_are_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("p");
+        fs::create_dir_all(&project).unwrap();
+        let m = CheckpointManager::new("proj".into(), "sess".into(), project.clone(), tmp.path().join("c"))
+            .await
+            .unwrap();
+        m.track_file_modification("/etc/passwd").await.unwrap();
+        m.track_file_modification("../escape.txt").await.unwrap();
+        assert!(m.file_tracker.read().await.tracked_files.is_empty());
+        assert!(m.safe_rel(std::path::Path::new("../x")).is_err());
+        assert!(m.safe_rel(&project.join("ok/file.txt")).is_ok());
     }
 }

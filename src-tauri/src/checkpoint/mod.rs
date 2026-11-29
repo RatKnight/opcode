@@ -53,8 +53,9 @@ pub struct FileSnapshot {
     pub checkpoint_id: String,
     /// Relative path from project root
     pub file_path: PathBuf,
-    /// Full content of the file (will be compressed)
-    pub content: String,
+    /// Full content of the file as raw bytes (will be compressed).
+    /// RatKnight fork: was a String, which turned binary files into "".
+    pub content: Vec<u8>,
     /// SHA-256 hash for integrity verification
     pub hash: String,
     /// Whether this file was deleted at this checkpoint

@@ -2251,8 +2251,8 @@ pub async fn get_checkpoint_diff(
         if let Some(to_file) = to_map.get(path) {
             if from_file.hash != to_file.hash {
                 // File was modified
-                let additions = to_file.content.lines().count();
-                let deletions = from_file.content.lines().count();
+                let additions = String::from_utf8_lossy(&to_file.content).lines().count();
+                let deletions = String::from_utf8_lossy(&from_file.content).lines().count();
 
                 modified_files.push(crate::checkpoint::FileDiff {
                     path: path.clone(),
