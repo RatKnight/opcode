@@ -20,16 +20,6 @@ export interface AnalyticsSettings {
   sessionId?: string;
 }
 
-export interface AnalyticsConfig {
-  apiKey: string;
-  apiHost?: string;
-  persistence?: 'localStorage' | 'memory';
-  autocapture?: boolean;
-  disable_session_recording?: boolean;
-  opt_out_capturing_by_default?: boolean;
-  loaded?: (posthog: any) => void;
-}
-
 export type EventName = 
   | 'session_created'
   | 'session_completed'

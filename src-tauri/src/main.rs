@@ -30,6 +30,9 @@ use commands::claude::{
     track_checkpoint_message, track_session_messages, update_checkpoint_settings,
     update_hooks_config, validate_hook_command, ClaudeProcessState,
 };
+use commands::diagnostics::{
+    clear_diagnostic_events, get_diagnostics_log_path, write_diagnostic_events,
+};
 use commands::mcp::{
     mcp_add, mcp_add_from_claude_desktop, mcp_add_json, mcp_get, mcp_get_server_status, mcp_list,
     mcp_read_project_config, mcp_remove, mcp_reset_project_choices, mcp_save_project_config,
@@ -184,6 +187,10 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            // Local diagnostics log
+            write_diagnostic_events,
+            clear_diagnostic_events,
+            get_diagnostics_log_path,
             // Claude & Project Management
             list_projects,
             create_project,
