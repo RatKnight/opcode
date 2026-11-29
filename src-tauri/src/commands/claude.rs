@@ -1652,6 +1652,7 @@ async fn spawn_claude_process(
     crate::security::approved_project(&app, &project_path).await?;
 
     // Spawn the process
+    super::children::prepare(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn Claude: {}", e))?;
@@ -1663,6 +1664,8 @@ async fn spawn_claude_process(
     // Get the child PID for logging
     let pid = child.id().unwrap_or(0);
     log::info!("Spawned Claude process with PID: {:?}", pid);
+    // Stopped if the app exits while it is still running.
+    let tracked = super::children::track(child.id());
 
     // Create readers first (before moving child)
     let stdout_reader = BufReader::new(stdout);
@@ -1699,6 +1702,7 @@ async fn spawn_claude_process(
     let prompt_clone = prompt.clone();
     let model_clone = model.clone();
     let stdout_task = tokio::spawn(async move {
+        let _tracked = tracked;
         let mut lines = stdout_reader.lines();
         while let Ok(Some(line)) = lines.next_line().await {
             log::debug!("Claude stdout: {}", line);

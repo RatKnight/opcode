@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod children;
 pub mod claude;
 pub mod diagnostics;
 pub mod mcp;

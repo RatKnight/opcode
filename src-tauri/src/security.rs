@@ -68,6 +68,17 @@ pub fn dialog_text(text: &str) -> String {
     out
 }
 
+/// The GTK dialog backend (rfd) passes the message to GTK as a printf format
+/// string, so a `%` in a command or path would change what the user sees, or
+/// crash. Double it there; GTK prints `%%` as `%`.
+fn for_native_dialog(text: String) -> String {
+    if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+        text.replace('%', "%%")
+    } else {
+        text
+    }
+}
+
 /// One-line, length-capped version of an untrusted name for dialogs.
 pub fn short_name(name: &str) -> String {
     let one: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
@@ -99,7 +110,7 @@ pub async fn confirm<R: Runtime>(
     let ok = ok_label.to_string();
     tokio::task::spawn_blocking(move || {
         app.dialog()
-            .message(text)
+            .message(for_native_dialog(text))
             .title(title)
             .kind(MessageDialogKind::Warning)
             .buttons(MessageDialogButtons::OkCancelCustom(ok, "Cancel".to_string()))
@@ -663,5 +674,11 @@ mod tests {
         assert!(validate_project_id(".").is_err());
         assert!(validate_project_id("-a/../b").is_err());
         assert!(validate_project_id("").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn percent_is_literal_in_native_dialogs() {
+        assert_eq!(for_native_dialog("a %s %n 100%%".into()), "a %%s %%n 100%%%%");
     }
 }

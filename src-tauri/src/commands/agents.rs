@@ -858,6 +858,7 @@ async fn spawn_agent_system(
 
     // Spawn the process
     info!("🚀 Spawning Claude system process...");
+    super::children::prepare(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| {
         error!("❌ Failed to spawn Claude process: {}", e);
         format!("Failed to spawn Claude: {}", e)
@@ -867,6 +868,7 @@ async fn spawn_agent_system(
 
     // Get the PID and register the process
     let pid = child.id().unwrap_or(0);
+    let tracked = super::children::track(child.id());
     let now = chrono::Utc::now().to_rfc3339();
     info!("✅ Claude process spawned successfully with PID: {}", pid);
 
@@ -911,6 +913,7 @@ async fn spawn_agent_system(
     let db_path_for_stdout = db_path.clone(); // Clone the db_path for the stdout task
 
     let stdout_task = tokio::spawn(async move {
+        let _tracked = tracked;
         info!("📖 Starting to read Claude stdout...");
         let mut lines = stdout_reader.lines();
         let mut line_count = 0;

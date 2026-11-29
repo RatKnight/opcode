@@ -341,6 +341,12 @@ fn main() {
             get_proxy_settings,
             save_proxy_settings,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|_app, event| {
+            // Don't leave Claude running with no window attached.
+            if let tauri::RunEvent::Exit = event {
+                commands::children::kill_all();
+            }
+        });
 }
