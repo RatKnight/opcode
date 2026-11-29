@@ -85,6 +85,7 @@ install -m 0644 "$SRC/src-tauri/icons/128x128.png" "$ICON_DIR/opcode-rat.png"
 install -m 0644 "$SRC/packaging/linux/opcode-rat.desktop" "$APP_DIR/opcode-rat.desktop"
 sed -i "s|@BIN@|$BIN_DIR/opcode|" "$APP_DIR/opcode-rat.desktop"
 install -m 0755 "$SRC/packaging/linux/opcode-update.sh" "$BIN_DIR/opcode-update.sh"
+install -m 0755 "$SRC/packaging/linux/opcode-upstream-check.sh" "$BIN_DIR/opcode-upstream-check.sh"
 update-desktop-database "$APP_DIR" 2>/dev/null || true
 
 echo "$target" > "$INSTALLED_FILE"

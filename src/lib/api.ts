@@ -43,6 +43,8 @@ export interface Project {
   created_at: number;
   /** Unix timestamp of the most recent session (if any) */
   most_recent_session?: number;
+  /** The project folder no longer exists */
+  missing?: boolean;
 }
 
 /**

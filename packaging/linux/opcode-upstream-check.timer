@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly check of the original opcode project
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

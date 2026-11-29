@@ -1,0 +1,7 @@
+[Unit]
+Description=Check the original opcode project for new commits
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/opcode-upstream-check.sh

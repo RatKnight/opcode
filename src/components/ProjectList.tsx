@@ -84,13 +84,18 @@ const getDisplayPath = (path: string, maxLength: number = 30): string => {
  * />
  */
 export const ProjectList: React.FC<ProjectListProps> = ({
-  projects,
+  projects: allProjects,
   onProjectClick,
   onOpenProject,
   className,
 }) => {
   const [showAll, setShowAll] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
+  const [showMissing, setShowMissing] = useState(false);
+
+  // RatKnight fork: projects whose folder is gone are hidden, not deleted.
+  const missingCount = allProjects.filter((p) => p.missing).length;
+  const projects = showMissing ? allProjects : allProjects.filter((p) => !p.missing);
   
   // Determine how many projects to show
   const projectsPerPage = showAll ? 10 : 5;
@@ -141,6 +146,18 @@ export const ProjectList: React.FC<ProjectListProps> = ({
 
         {/* Content */}
         <div className="flex-1 overflow-y-auto p-6">
+          {missingCount > 0 && (
+            <button
+              onClick={() => {
+                setShowMissing((v) => !v);
+                setCurrentPage(1);
+              }}
+              className="mb-3 text-caption text-muted-foreground hover:text-foreground transition-colors"
+            >
+              {showMissing ? "Hide" : "Show"} {missingCount} project{missingCount === 1 ? "" : "s"} with a
+              missing folder
+            </button>
+          )}
           {/* Recent projects section */}
           {displayedProjects.length > 0 ? (
             <Card className="p-6">

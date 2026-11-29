@@ -36,6 +36,9 @@ pub struct Project {
     pub created_at: u64,
     /// Unix timestamp of the most recent session (if any)
     pub most_recent_session: Option<u64>,
+    /// The project folder no longer exists (hidden by default in the list).
+    #[serde(default)]
+    pub missing: bool,
 }
 
 /// Represents a session with its metadata
@@ -729,8 +732,10 @@ fn list_projects_blocking() -> Result<Vec<Project>, String> {
                 }
             }
 
+            let missing = !std::path::Path::new(&project_path).is_dir();
             projects.push(Project {
                 id: dir_name.to_string(),
+                missing,
                 path: project_path,
                 sessions,
                 created_at,
@@ -802,6 +807,7 @@ pub async fn create_project(app: AppHandle, path: String) -> Result<Project, Str
         sessions: Vec::new(),
         created_at,
         most_recent_session: None,
+        missing: false,
     })
 }
 
@@ -1678,6 +1684,11 @@ async fn spawn_claude_process(
         *current_process = Some(child);
     }
 
+    // Set when the run ends with tool calls waiting for approval.
+    let blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let blocked_reader = blocked.clone();
+    let notify_project = project_path.clone();
+
     // Spawn tasks to read stdout and stderr
     let app_handle = app.clone();
     let session_id_holder_clone = session_id_holder.clone();
@@ -1695,6 +1706,11 @@ async fn spawn_claude_process(
             // Parse the line to check for init message with session ID
             if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) {
                 super::permissions::observe(&run, &msg);
+                if msg["type"] == "result"
+                    && msg["permission_denials"].as_array().is_some_and(|d| !d.is_empty())
+                {
+                    blocked_reader.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 if msg["type"] == "system" && msg["subtype"] == "init" {
                     if let Some(claude_session_id) = msg["session_id"].as_str() {
                         let mut session_id_guard = session_id_holder_clone.lock().unwrap();
@@ -1769,6 +1785,12 @@ async fn spawn_claude_process(
             match child.wait().await {
                 Ok(status) => {
                     log::info!("Claude process exited with status: {}", status);
+                    super::notify::chat_finished(
+                        &app_handle_wait,
+                        &notify_project,
+                        status.success(),
+                        blocked.load(std::sync::atomic::Ordering::SeqCst),
+                    );
                     // Add a small delay to ensure all messages are processed
                     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                     if let Some(ref session_id) = *session_id_holder_clone3.lock().unwrap() {

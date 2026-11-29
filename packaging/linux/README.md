@@ -15,12 +15,17 @@ Build needs:
 The binary links the system webkit2gtk, OpenSSL, SQLite and libzstd, so OS
 updates patch those libraries.
 
+`opcode-upstream-check.timer` runs weekly and only notifies you when the
+original project has commits this fork doesn't.
+
 Install:
 
     install -Dm755 packaging/linux/opcode-update.sh ~/.local/bin/opcode-update.sh
     install -Dm644 packaging/linux/opcode-update.{service,timer} -t ~/.config/systemd/user/
     ~/.local/bin/opcode-update.sh --force
     systemctl --user enable --now opcode-update.timer
+    install -Dm644 packaging/linux/opcode-upstream-check.{service,timer} -t ~/.config/systemd/user/
+    systemctl --user daemon-reload && systemctl --user enable --now opcode-upstream-check.timer
 
 Installed files: `~/.local/bin/opcode`, `~/.local/share/applications/opcode-rat.desktop`,
 `~/.local/share/icons/hicolor/128x128/apps/opcode-rat.png`. State and log:
@@ -28,7 +33,8 @@ Installed files: `~/.local/bin/opcode`, `~/.local/share/applications/opcode-rat.
 
 Uninstall:
 
-    systemctl --user disable --now opcode-update.timer
+    systemctl --user disable --now opcode-update.timer opcode-upstream-check.timer
+    rm ~/.config/systemd/user/opcode-upstream-check.{service,timer} ~/.local/bin/opcode-upstream-check.sh
     rm ~/.config/systemd/user/opcode-update.{service,timer} ~/.local/bin/opcode{,-update.sh} \
        ~/.local/share/applications/opcode-rat.desktop ~/.local/share/icons/hicolor/128x128/apps/opcode-rat.png
     rm -r ~/.local/share/opcode-rat
